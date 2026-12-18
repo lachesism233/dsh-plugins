@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Usage & cost",
+    "description": "Adds a “Usage & cost” sidebar entry and a customizable badge: show estimated cost or tokens for all time, the last 30 or 7 days, or custom start/end dates, always with a visible range label. Opening the entry shows a detailed local usage dashboard — overview, spend/token trend and composition, model, workspace and origin breakdowns, a weekday-by-hour heatmap, and a searchable, sortable, filterable session ledger with expandable details. Reads local session logs only; no telemetry or external requests. Costs are estimated from DeepSeek public list prices and peak/off-peak rates, not an actual bill. The composer’s built-in DSH usage display stays untouched."
+  }
+}

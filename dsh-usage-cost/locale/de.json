@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Nutzung & Kosten",
+    "description": "Fügt einen Sidebar-Eintrag „Nutzung & Kosten“ mit einem anpassbaren Badge hinzu: geschätzte Kosten oder Tokens für die gesamte Zeit, die letzten 30 oder 7 Tage oder frei gewählte Start-/Enddaten, stets mit sichtbarer Zeitraumangabe. Der Eintrag öffnet ein detailliertes lokales Nutzungs-Dashboard – Übersicht, Kosten-/Token-Verlauf und -Aufschlüsselung, Ranglisten nach Modell, Arbeitsbereich und Ursprung, eine Wochentag×Stunde-Heizmap sowie ein durchsuchbares, sortierbares, filterbares Sitzungsverzeichnis mit aufklappbaren Details. Liest nur lokale Sitzungsprotokolle; keine Telemetrie, keine externen Anfragen. Kosten werden aus öffentlichen DeepSeek-Preisen und Haupt-/Nebenzeiten geschätzt, keine tatsächliche Rechnung. Die integrierte DSH-Nutzungsanzeige unter dem Eingabefeld bleibt unverändert."
+  }
+}

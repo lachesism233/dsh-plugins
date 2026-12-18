@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Uso y coste",
+    "description": "Añade una entrada «Uso y coste» en la barra lateral y una insignia personalizable: muestra el coste estimado o los tokens de todo el periodo, los últimos 30 o 7 días, o fechas de inicio y fin personalizadas, siempre con la etiqueta del rango. Al abrir la entrada se muestra un panel local detallado con resumen, tendencia y composición de gasto/tokens, desglose por modelo, espacio de trabajo y origen, mapa de calor de día×hora y un registro de sesiones con búsqueda, orden, filtros y detalles desplegables. Solo lee registros locales de sesiones; sin telemetría ni peticiones externas. El coste se estima con los precios públicos de DeepSeek y tarifas de hora punta/valle, no es una factura real. La visualización de uso integrada de DSH bajo el compositor no se modifica."
+  }
+}

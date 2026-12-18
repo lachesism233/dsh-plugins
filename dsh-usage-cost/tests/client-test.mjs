@@ -1,0 +1,921 @@
+// Client integration tests with real React + jsdom and real local snapshots.
+// These exercise slot registration, rendering, filters, sorting, expansion, toggles,
+// refresh/failure recovery, the sidebar indicator, and the composer shortcut.
+import fs from 'node:fs'
+import path from 'node:path'
+import zlib from 'node:zlib'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { JSDOM } from 'jsdom'
+import { applyEvent, buildSnapshot, createLedger } from '../ledger.js'
+
+const require = createRequire(import.meta.url)
+const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://127.0.0.1:51790/', pretendToBeVisual: true })
+globalThis.window = dom.window
+globalThis.document = dom.window.document
+globalThis.HTMLElement = dom.window.HTMLElement
+globalThis.Node = dom.window.Node
+globalThis.MutationObserver = dom.window.MutationObserver
+globalThis.getComputedStyle = dom.window.getComputedStyle
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const React = require('react')
+const { createRoot } = require('react-dom/client')
+const { act } = React
+
+const delay = (ms = 15) => new Promise((resolve) => setTimeout(resolve, ms))
+
+let failures = 0
+let checks = 0
+function check(name, cond, detail = '') {
+  checks++
+  if (!cond) { failures++; console.log('FAIL', name, detail ? ':: ' + detail : '') }
+}
+function eq(name, actual, expected) {
+  check(name + ' [' + JSON.stringify(actual) + ']', Object.is(actual, expected), 'expected ' + JSON.stringify(expected))
+}
+
+// ------------------------------------------------------------------ input data
+const rootDir = path.join(process.env.DSH_HOME, 'sessions')
+const files = []
+function walk(dir) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const f = path.join(dir, e.name)
+    if (e.isDirectory()) walk(f)
+    else if (/^session\.v\d+\.jsonl(\.zstd)?$/.test(e.name)) files.push(f)
+  }
+}
+walk(rootDir)
+const ledgers = new Map()
+for (const file of files) {
+  const raw = fs.readFileSync(file)
+  const text = file.endsWith('.zstd') ? zlib.zstdDecompressSync(raw).toString('utf8') : raw.toString('utf8')
+  const events = []
+  for (const line of text.split('\n')) if (line) { try { events.push(JSON.parse(line)) } catch {} }
+  const header = events.find((e) => e.type === 'session')
+  const id = header?.id || path.basename(path.dirname(file))
+  const ledger = createLedger(header)
+  for (const ev of events) if (ev.type !== 'session') applyEvent(ledger, ev)
+  ledgers.set(id, ledger)
+}
+const now = Date.now()
+const snaps = {
+  all: buildSnapshot(ledgers, { now, range: 'all' }),
+  '7d': buildSnapshot(ledgers, { now, range: '7d' }),
+  '30d': buildSnapshot(ledgers, { now, range: '30d' }),
+}
+check('test corpus has usage', snaps.all.stats.requests > 0 && snaps.all.sessions.length > 0)
+
+function yuan(costNano) {
+  const v = costNano / 1e9
+  if (v === 0) return '¥0.00'
+  if (v < 0.001) return '¥' + v.toFixed(5)
+  if (v < 0.01) return '¥' + v.toFixed(4)
+  if (v < 1) return '¥' + v.toFixed(3)
+  return '¥' + v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+}
+function compact(n) {
+  if (n <= 0) return '0'
+  if (n < 1000) return String(Math.round(n))
+  if (n < 999950) return (n / 1e3).toFixed(1) + 'K'
+  if (n < 999950000) return (n / 1e6).toFixed(2) + 'M'
+  return (n / 1e9).toFixed(2) + 'B'
+}
+function pct(part, total) { return (part / total * 100).toFixed(1) + '%' }
+function shiftDateForTest(date, delta) {
+  const [year, month, day] = date.split('-').map(Number)
+  return new Date(Date.UTC(year, month - 1, day + delta)).toISOString().slice(0, 10)
+}
+function compactDatesForTest(from, to) {
+  const sameYear = from.slice(0, 4) === to.slice(0, 4)
+  const one = (date) => sameYear ? date.slice(5).replace('-', '/') : date.replace(/-/g, '/')
+  return from === to ? one(from) : one(from) + '–' + one(to)
+}
+
+// ------------------------------------------------------------------ jsdom + module harness
+const textNodes = new WeakMap()
+dom.window.fetch = async (url, init) => {
+  if (!activeFetch) throw new Error('no fetch stub')
+  return activeFetch(String(url), init)
+}
+globalThis.fetch = dom.window.fetch
+const intervals = []
+let nextInterval = 1
+dom.window.setInterval = (fn, ms) => { const id = nextInterval++; intervals.push({ id, fn, ms, cleared: false }); return id }
+dom.window.clearInterval = (id) => { const entry = intervals.find((x) => x.id === id); if (entry) entry.cleared = true }
+globalThis.setInterval = dom.window.setInterval
+globalThis.clearInterval = dom.window.clearInterval
+
+let activeFetch = null
+let spec
+dom.window.__ModuleLoader__ = { load(value) { spec = value } }
+const here = path.dirname(fileURLToPath(import.meta.url))
+const clientCode = fs.readFileSync(path.join(here, '..', 'client.js'), 'utf8')
+const clientCss = clientCode.slice(clientCode.indexOf('const CSS = `') + 'const CSS = `'.length, clientCode.indexOf('\n`\n\n    /* ------------------------------------------------------------------ plugin entry */'))
+dom.window.eval(clientCode)
+eq('module id', spec.id, '@local/dsh-usage-cost')
+check('factory is a function', typeof spec.factory === 'function')
+check('no Harness client package is required', !/require\(['"]@deepseek-ai\//.test(clientCode))
+check('CSS has no raw hex/rgb/hsl colour literals', !/#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/.test(clientCss))
+check('CSS references theme alias tokens', clientCss.includes('var(--dsw-alias-bg-base)') && clientCss.includes('var(--dsw-alias-brand-primary)') && clientCss.includes('var(--dsw-alias-label-primary)'))
+
+const apps = []
+const consoleErrors = []
+const originalConsoleError = console.error
+console.error = (...args) => { consoleErrors.push(args.map(String).join(' ')); originalConsoleError(...args) }
+
+function makeFetch(options = {}) {
+  let failing = Boolean(options.fail)
+  const calls = []
+  async function fetchImpl(url, init) {
+    calls.push({ url: String(url), init })
+    if (fetchImpl.handler) {
+      const custom = await fetchImpl.handler(String(url), init)
+      if (custom) return custom
+    }
+    const u = new URL(String(url), 'http://127.0.0.1:51790/')
+    const range = u.searchParams.get('range') || 'all'
+    if (failing) throw new Error('simulated network failure')
+    const payload = JSON.parse(JSON.stringify(snaps[range] || snaps.all))
+    payload.generatedAt = Date.now()
+    return { ok: true, status: 200, async json() { return payload } }
+  }
+  return { fetchImpl, calls, setFailing(value) { failing = value }, setHandler(fn) { fetchImpl.handler = fn } }
+}
+
+async function makeApp(options = {}) {
+  const fetchState = options.fetchState || makeFetch(options)
+  activeFetch = fetchState.fetchImpl
+  if (!options.keepStorage) {
+    try { dom.window.localStorage.clear() } catch {}
+  }
+  let dictionaries = null
+  let locale = options.locale || 'zh'
+  const missing = new Set()
+  const cleanups = []
+  const regs = []
+  const layout = { selected: null, selectPanel(id) { this.selected = id } }
+  const ui = { opened: null, openSession(id) { this.opened = id } }
+  const roots = []
+  const ctx = {
+    effect(fn) { const disposer = fn(); if (typeof disposer === 'function') cleanups.push(disposer); return disposer },
+    locale: {
+      register(ns, dicts) { dictionaries = { ns, dicts }; return () => { dictionaries = null } },
+      bind(ns) {
+        return (key, params) => {
+          let value = dictionaries?.dicts?.[locale]?.[key]
+          if (value === undefined) value = dictionaries?.dicts?.en?.[key]
+          if (value === undefined) { missing.add(key); value = key }
+          if (params) for (const [k, v] of Object.entries(params)) value = value.split('{' + k + '}').join(String(v))
+          return value
+        }
+      },
+    },
+    get(name) { return name === 'layout' ? layout : name === 'uiWorkspace' ? ui : undefined },
+    slots: {
+      inject(slot, callback) { const reg = callback(); regs.push({ slot, ...reg }); return () => {} },
+      register(registerOptions, component) { return { options: registerOptions, component } },
+    },
+  }
+  const plugin = spec.factory((name) => { if (name === 'react') return React; throw new Error('unexpected require ' + name) })
+  plugin.apply(ctx)
+  const app = {
+    ctx, regs, roots, cleanups, layout, ui, missing, fetchState, fetchCalls: fetchState.calls,
+    dictionaries: () => dictionaries,
+    setLocale(value) { locale = value },
+  }
+  apps.push(app)
+  return app
+}
+
+function regOf(app, slot, predicate) {
+  return app.regs.find((r) => r.slot === slot && (!predicate || predicate(r)))
+}
+
+async function render(app, reg, owner = {}) {
+  const container = dom.window.document.createElement('div')
+  container.setAttribute('data-test-root', reg.slot)
+  dom.window.document.body.appendChild(container)
+  const root = createRoot(container)
+  const injected = typeof reg.options.inject === 'function' ? reg.options.inject(owner) : {}
+  const props = {
+    ...owner,
+    ...(reg.options.locale ? { t: app.ctx.locale.bind(reg.options.locale) } : {}),
+    ...injected,
+  }
+  app.roots.push({ root, container })
+  await act(async () => { root.render(React.createElement(reg.component, props)); await delay(35) })
+  return { container, root, props }
+}
+
+async function renderSlot(app, slot, owner = {}, predicate) {
+  const reg = regOf(app, slot, predicate)
+  if (!reg) throw new Error('no registration for ' + slot)
+  return render(app, reg, owner)
+}
+
+async function flush(ms = 35) {
+  await act(async () => { await delay(ms) })
+}
+
+async function click(app, element) {
+  if (!element) throw new Error('click target missing')
+  await act(async () => {
+    element.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, view: dom.window }))
+    await delay(30)
+  })
+}
+
+async function hover(app, element, type = 'mouseover') {
+  if (!element) throw new Error('hover target missing')
+  await act(async () => {
+    element.dispatchEvent(new dom.window.MouseEvent(type, { bubbles: true, cancelable: true, view: dom.window }))
+    await delay(20)
+  })
+}
+
+async function focusElement(app, element) {
+  if (!element) throw new Error('focus target missing')
+  await act(async () => {
+    element.focus()
+    await delay(25)
+  })
+}
+
+async function keyDown(app, element, key) {
+  if (!element) throw new Error('key target missing')
+  await act(async () => {
+    element.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+    await delay(25)
+  })
+}
+
+async function typeInput(app, input, value) {
+  const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set
+  await act(async () => {
+    setter.call(input, value)
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    await delay(25)
+  })
+}
+
+async function cleanupApp(app) {
+  for (const { root, container } of app.roots) {
+    await act(async () => { root.unmount() })
+    container.remove()
+  }
+  for (const disposer of app.cleanups.splice(0).reverse()) {
+    try { await disposer() } catch (error) { console.log('cleanup error', error) }
+  }
+  activeFetch = null
+}
+
+function textOf(element) {
+  const clone = element.cloneNode(true)
+  for (const style of clone.querySelectorAll('style')) style.remove()
+  return clone.textContent.replace(/\s+/g, ' ').trim()
+}
+function byText(root, selector, text) {
+  return Array.from(root.querySelectorAll(selector)).find((el) => el.textContent.trim() === text || el.textContent.includes(text))
+}
+function btnText(root, selector, text) {
+  return Array.from(root.querySelectorAll(selector)).find((el) => el.textContent.trim() === text)
+}
+
+// ------------------------------------------------------------------ 1. registration + dictionaries + sidebar indicator
+{
+  const app = await makeApp()
+  const dicts = app.dictionaries()
+  check('dictionaries registered under plugin namespace', dicts && dicts.ns === 'localUsageCost')
+  eq('baseline locales registered', Object.keys(dicts.dicts).sort().join(','), 'en,zh')
+  const zk = Object.keys(dicts.dicts.zh).sort()
+  const ek = Object.keys(dicts.dicts.en).sort()
+  check('zh and en have identical key sets', JSON.stringify(zk) === JSON.stringify(ek), 'zh=' + zk.length + ' en=' + ek.length)
+  check('all zh values are non-empty strings', zk.every((k) => typeof dicts.dicts.zh[k] === 'string' && dicts.dicts.zh[k].length > 0))
+  check('all en values are non-empty strings', ek.every((k) => typeof dicts.dicts.en[k] === 'string' && dicts.dicts.en[k].length > 0))
+
+  const iconReg = regOf(app, 'sidebar.panellist')
+  const trailingReg = regOf(app, 'sidebar.panellist.trailing')
+  const mainReg = regOf(app, 'main')
+  check('sidebar icon registration exists', Boolean(iconReg))
+  check('sidebar trailing registration exists', Boolean(trailingReg))
+  check('main panel registration exists', Boolean(mainReg))
+  check('composer dock is not overridden (built-in usage readout stays in place)', !regOf(app, 'conversation.composer.dock'))
+  eq('icon slot id', iconReg.options.id, 'usage-cost')
+  eq('icon slot name', iconReg.options.name, 'sidebar.panellist')
+  eq('icon slot locale namespace', iconReg.options.locale, 'localUsageCost')
+  check('icon sidebar label in zh', iconReg.options.label() === '用量与费用')
+  eq('trailing shares panel id', trailingReg.options.id, 'usage-cost')
+  eq('main uses keyed panel id', mainReg.options.key, 'usage-cost')
+  eq('main slot name', mainReg.options.name, 'main')
+  check('dashboard inject supplies store + prefs + openSession', typeof mainReg.options.inject().openSession === 'function' && mainReg.options.inject().store && mainReg.options.inject().prefs)
+  check('sidebar trailing inject supplies store + prefs', Boolean(trailingReg.options.inject().store) && Boolean(trailingReg.options.inject().prefs))
+  eq('plugin registers exactly three slots (no composer takeover)', app.regs.map((r) => r.slot).sort().join(','), 'main,sidebar.panellist,sidebar.panellist.trailing')
+
+  app.setLocale('en')
+  check('sidebar label follows active locale (en)', iconReg.options.label() === 'Usage & cost')
+  app.setLocale('zh')
+
+  // Icon at the size the sidebar requests.
+  const icon = await render(app, iconReg, { size: 16, active: true })
+  const svg = icon.container.querySelector('svg')
+  check('sidebar icon renders an svg', Boolean(svg) && svg.getAttribute('width') === '16' && svg.getAttribute('aria-hidden') === 'true')
+  eq('icon has no click handler of its own (sidebar owns the row)', icon.props.onClick, undefined)
+
+  // Trailing costs in the sidebar, fetched from the shared snapshot store.
+  const trailing = await render(app, trailingReg, { wide: true, active: false })
+  await flush()
+  const costEl = trailing.container.querySelector('[data-luc-sidebar-cost]')
+  check('sidebar trailing displays local estimated cost', Boolean(costEl))
+  eq('sidebar trailing defaults to all-time cost with visible range', costEl.textContent, '全部 · ' + yuan(snaps.all.stats.costNano))
+  eq('sidebar trailing exposes default metric in data attribute', costEl.getAttribute('data-luc-sidebar-metric'), 'cost')
+  eq('sidebar trailing exposes default range in data attribute', costEl.getAttribute('data-luc-sidebar-range'), 'all')
+  check('sidebar trailing tooltip names range, cost, estimate caveat and customization hint', costEl.title.includes('范围：全部') && costEl.title.includes('估算费用：' + yuan(snaps.all.stats.costNano)) && costEl.title.includes('不是实际账单') && costEl.title.includes('自定义角标'), costEl.title)
+  eq('fetch used authenticated same-origin URL', app.fetchCalls[0].url, '/dsh-local-usage/snapshot?range=all')
+  eq('fetch credentials same-origin', app.fetchCalls[0].init.credentials, 'same-origin')
+  eq('fetch cache no-store', app.fetchCalls[0].init.cache, 'no-store')
+  check('one shared polling interval at 15s for trailing subscribers', intervals.filter((i) => !i.cleared && i.ms === 15000).length === 1, JSON.stringify(intervals))
+  // Narrow/collapsed sidebar renders no trailing text.
+  const trailingNarrow = await render(app, trailingReg, { wide: false, active: false })
+  await flush()
+  eq('collapsed sidebar has no trailing cost', trailingNarrow.container.textContent, '')
+  eq('no missing locale keys so far', app.missing.size, 0)
+  await cleanupApp(app)
+  check('cleanup clears polling interval', intervals.every((i) => i.cleared))
+  eq('no console errors in registration/sidebar test', consoleErrors.length, 0)
+}
+
+// ------------------------------------------------------------------ 2. dashboard initial render, content, methodology
+const all = snaps.all
+{
+  const app = await makeApp()
+  const view = await renderSlot(app, 'main')
+  const root = view.container
+  await flush()
+  eq('dashboard issues one range=all fetch', app.fetchCalls.filter((c) => c.url.includes('range=all')).length, 1)
+  check('dashboard title', root.querySelector('.luc-title').textContent === '用量与费用')
+  check('eyebrow present', root.querySelector('.luc-eyebrow').textContent.includes('本机用量账本'))
+  check('range labels present', textOf(root.querySelector('.luc-toolbar')).includes('全部') && textOf(root.querySelector('.luc-toolbar')).includes('近 30 天') && textOf(root.querySelector('.luc-toolbar')).includes('近 7 天'))
+  check('range summary shows Beijing date span', root.querySelector('.luc-toolbar-range').textContent.includes(all.range.startDate) && root.querySelector('.luc-toolbar-range').textContent.includes(all.range.endDate) && root.querySelector('.luc-toolbar-range').textContent.includes('北京时间'))
+  eq('estimated total cost rendered', root.querySelector('.luc-hero-value').textContent, yuan(all.stats.costNano))
+  check('estimate disclaimer is visible', textOf(root.querySelector('.luc-hero-cost')).includes('不是实际账单'))
+  const heroText = textOf(root.querySelector('.luc-hero-cost'))
+  check('hero labels active-day average with its denominator', heroText.includes(`活跃日均花费 ${yuan(all.stats.costNano / Math.max(1, all.stats.activeDays))}（${all.stats.activeDays} 个有用量日）`) && heroText.includes('平均每会话'), heroText)
+  const kpis = textOf(root.querySelector('.luc-hero-grid'))
+  check('total tokens compact and exact shown', kpis.includes(compact(all.stats.tokens.totalTokens)) && kpis.includes(all.stats.tokens.totalTokens.toLocaleString('en-US')))
+  const prompt = all.stats.tokens.uncachedInputTokens + all.stats.tokens.cacheReadTokens + all.stats.tokens.cacheWriteTokens
+  check('cache hit rate shown', kpis.includes(pct(all.stats.tokens.cacheReadTokens, prompt)))
+  check('cache savings shown', kpis.includes(yuan(all.stats.savedNano)))
+  check('sessions/turns/calls shown', kpis.includes(String(all.stats.sessions)) && kpis.includes(all.stats.stats ? '' : all.stats.turns.toLocaleString('en-US')) && kpis.includes(all.stats.requests.toLocaleString('en-US')))
+  eq('four insight tiles', root.querySelectorAll('.luc-insight').length, 4)
+  eq('three KPI cards plus hero cost', root.querySelectorAll('.luc-kpi').length, 3)
+  check('trend chart has one bar per day including zeros', root.querySelectorAll('.luc-bar-col').length === all.days.length && all.days.length > 0)
+  check('trend bars expose per-day aria labels', Array.from(root.querySelectorAll('.luc-bar-col')).every((col) => {
+    return col.getAttribute('role') === 'button' && col.getAttribute('tabindex') === '0'
+      && col.getAttribute('aria-pressed') === 'false'
+      && typeof col.getAttribute('aria-label') === 'string' && col.getAttribute('aria-label').length > 10
+      && col.querySelector('.luc-bar') && col.querySelector('.luc-bar').getAttribute('aria-hidden') === 'true'
+  }))
+  check('chart readout defaults to peak day', textOf(root.querySelector('.luc-chart-readout')).includes('峰值') && textOf(root.querySelector('.luc-chart-readout')).includes(all.days.find((d) => d.costNano === Math.max(...all.days.map((x) => x.costNano))).date))
+  const initialFooter = textOf(root.querySelector('.luc-chart-footer'))
+  check('chart footer labels calendar-day average with day count and peak', initialFooter.includes('自然日日均') && initialFooter.includes(`· ${all.days.length} 天（含无用量日）`) && initialFooter.includes('单日最高') && initialFooter.includes(yuan(all.stats.costNano / all.days.length)), initialFooter)
+  eq('composition donut has 3 nonzero segments and an accessible label', root.querySelectorAll('.luc-donut-seg').length, 3)
+  check('donut aria label describes cost mix', root.querySelector('.luc-donut').getAttribute('aria-label').includes('费用构成环形图'))
+  check('cost mix legend includes bucket labels, shares, compact tokens, cost', ['未缓存输入', '缓存读取', '输出', '%', 'tok', '¥'].every((s) => textOf(root.querySelector('.luc-mix-card')).includes(s)))
+  check('savings callout mentions saved value and cache hit rate', textOf(root.querySelector('.luc-callout')).includes(yuan(all.stats.savedNano)) && textOf(root.querySelector('.luc-callout')).includes('缓存命中率'))
+  eq('rank cards present (models + workspaces)', root.querySelectorAll('.luc-rank-card').length, 2)
+  eq('model rows match models', root.querySelectorAll('.luc-rank-card')[0].querySelectorAll('.luc-rank-row').length, all.models.length)
+  eq('workspace rows match workspaces', root.querySelectorAll('.luc-rank-card')[1].querySelectorAll('.luc-rank-row').length, all.workspaces.length)
+  check('origin breakdown present', textOf(root.querySelector('.luc-mix-card')) !== '' && textOf(root.querySelectorAll('.luc-rank-card')[0]).includes('会话来源'))
+  check('origin stack accessible', root.querySelector('.luc-stack').getAttribute('role') === 'img' && root.querySelector('.luc-stack').getAttribute('aria-label').includes('会话来源'))
+  const originBlock = root.querySelector('.luc-origin-block')
+  check('origin is a real subsection heading', originBlock.querySelector('h3').textContent === '会话来源')
+  check('origin legend shows visible cost and share, not just counts', all.origins.every((origin) => textOf(originBlock).includes(yuan(origin.costNano)) && textOf(originBlock).includes((origin.costNano / all.stats.costNano * 100).toFixed(1) + '%')))
+  check('origin stack accessible label summarizes costs', all.origins.every((origin) => root.querySelector('.luc-stack').getAttribute('aria-label').includes(yuan(origin.costNano))))
+  eq('heatmap renders 7 x 24 cells', root.querySelectorAll('.luc-heat-cell').length, 168)
+  check('heatmap has filled cells and accessible labels', root.querySelectorAll('.luc-heat-cell-filled').length > 0 && Array.from(root.querySelectorAll('.luc-heat-cell')).every((c) => c.getAttribute('role') === 'img' && c.getAttribute('aria-label').includes('¥')))
+  eq('heatmap uses one roving tab stop', Array.from(root.querySelectorAll('.luc-heat-cell')).filter((c) => c.getAttribute('tabindex') === '0').length, 1)
+  check('heatmap readout names busiest weekday/hour', root.querySelector('.luc-heat-readout').textContent.includes(':00'))
+  check('session table renders every session in range', root.querySelectorAll('.luc-table-row').length === all.sessions.length && all.sessions.length > 0)
+  eq('table result count text', root.querySelector('.luc-table-result').textContent, `显示 ${all.sessions.length} / ${all.sessions.length} 个会话`)
+  const firstTitle = root.querySelector('.luc-table-row .luc-session-title-text').textContent
+  eq('table default order is cost desc', firstTitle, all.sessions[0].title)
+  check('table shows origin badge for subagent rows', all.sessions.some((s) => s.origin === 'subagent') ? textOf(root.querySelector('.luc-table')).includes('子代理') : true)
+  check('methodology is collapsed initially', root.querySelector('details.luc-method').open === false)
+  check('methodology summary present', textOf(root.querySelector('.luc-method-summary')).includes('数据口径、内置牌价与已知限制'))
+  await click(app, root.querySelector('.luc-method-summary'))
+  check('methodology opens on click', root.querySelector('details.luc-method').open === true)
+  const methodText = textOf(root.querySelector('details.luc-method'))
+  check('methodology covers sources, tokens, cost, limits', methodText.includes('数据从哪来') && methodText.includes('Token 怎么算') && methodText.includes('费用怎么算') && methodText.includes('已知限制'))
+  check('methodology price table has Flash and Pro rows', root.querySelectorAll('.luc-price-table tbody tr').length === 2 && methodText.includes('0.02 / 0.04') && methodText.includes('0.15 / 0.3'))
+  check('methodology notes local-only computation', methodText.includes('不发送遥测'))
+  eq('all locale keys resolved on initial dashboard', app.missing.size, 0)
+  eq('no React console errors on initial dashboard', consoleErrors.length, 0)
+
+  // ---------------------------------------------------------------- interactions on the same view
+  const table = () => root.querySelector('.luc-table')
+  const rowTitles = () => Array.from(root.querySelectorAll('.luc-table-row .luc-session-title-text')).map((el) => el.textContent)
+
+  // Search by the unique tail of the most expensive session id.
+  const targetSession = all.sessions[0]
+  const search = root.querySelector('.luc-search-input')
+  await typeInput(app, search, targetSession.id.slice(-8))
+  eq('search narrows the table to the matching session', root.querySelectorAll('.luc-table-row').length, 1)
+  eq('search finds by session id suffix', rowTitles()[0], targetSession.title)
+  check('search clear button appears', Boolean(root.querySelector('.luc-search-clear')))
+  await click(app, root.querySelector('.luc-search-clear'))
+  eq('clearing search restores all rows', root.querySelectorAll('.luc-table-row').length, all.sessions.length)
+
+  // Sort by tokens descending then ascending.
+  const tokenHeader = Array.from(root.querySelectorAll('.luc-sort-btn')).find((b) => b.textContent.includes('Token'))
+  await click(app, tokenHeader)
+  const tokenDesc = all.sessions.slice().sort((a, b) => (b.tokens.totalTokens - a.tokens.totalTokens) || (b.costNano - a.costNano))
+  eq('token header sorts descending by total tokens', rowTitles()[0], tokenDesc[0].title)
+  eq('token header aria-sort reflects descending', tokenHeader.closest('th').getAttribute('aria-sort'), 'descending')
+  await click(app, tokenHeader)
+  const tokenAsc = all.sessions.slice().sort((a, b) => (a.tokens.totalTokens - b.tokens.totalTokens) || (b.costNano - a.costNano))
+  eq('token header toggles ascending', rowTitles()[0], tokenAsc[0].title)
+  // Back to cost descending.
+  const costHeader = Array.from(root.querySelectorAll('.luc-sort-btn')).find((b) => b.textContent.includes('估算费用'))
+  await click(app, costHeader)
+  const costDesc = all.sessions.slice().sort((a, b) => (b.costNano - a.costNano) || (b.tokens.totalTokens - a.tokens.totalTokens))
+  eq('cost header restores default desc order', rowTitles()[0], costDesc[0].title)
+
+  // Filter by the highest-cost workspace.
+  const workspace = all.workspaces[0]
+  const wsButton = Array.from(root.querySelectorAll('.luc-rank-card')[1].querySelectorAll('.luc-rank-row')).find((el) => el.getAttribute('title') === workspace.cwd)
+  check('top workspace row exists', Boolean(wsButton))
+  await click(app, wsButton)
+  const wsSessions = all.sessions.filter((s) => s.cwd === workspace.cwd)
+  eq('workspace filter narrows table to its sessions', root.querySelectorAll('.luc-table-row').length, wsSessions.length)
+  check('workspace filter chip appears', textOf(root.querySelector('.luc-filter-chip')).includes('工作区') && textOf(root.querySelector('.luc-filter-chip')).includes(workspace.name))
+  eq('active workspace row is pressed', wsButton.getAttribute('aria-pressed'), 'true')
+  check('table result reflects filtered count', root.querySelector('.luc-table-result').textContent.includes(`显示 ${wsSessions.length} / ${all.sessions.length}`))
+  // Combine with search to zero results and use empty-state clear-all.
+  await typeInput(app, root.querySelector('.luc-search-input'), 'zzzz-no-such-session-zzzz')
+  eq('search + filter can produce zero rows', root.querySelectorAll('.luc-table-row').length, 0)
+  check('empty state explains and offers clear all', textOf(root.querySelector('.luc-table-empty')).includes('没有符合条件的会话') && Boolean(root.querySelector('.luc-table-empty button')))
+  await click(app, root.querySelector('.luc-table-empty button'))
+  eq('clear all restores all rows', root.querySelectorAll('.luc-table-row').length, all.sessions.length)
+  check('clear all removes filter chip', !root.querySelector('.luc-filter-chip'))
+  eq('workspace row no longer pressed', wsButton.getAttribute('aria-pressed'), 'false')
+
+  // Model filter: click active model twice toggles.
+  const model = all.models[0]
+  const modelButton = Array.from(root.querySelectorAll('.luc-rank-card')[0].querySelectorAll('.luc-rank-row')).find((el) => el.textContent.includes(model.model))
+  await click(app, modelButton)
+  eq('model filter leaves sessions that contributed to that model', root.querySelectorAll('.luc-table-row').length, all.sessions.filter((s) => (s.modelKeys || [s.modelKey]).includes(model.key)).length)
+  await click(app, modelButton)
+  eq('clicking active model clears filter', root.querySelectorAll('.luc-table-row').length, all.sessions.length)
+
+  // Expand a session, inspect breakdown, open the underlying session.
+  const firstRow = root.querySelector('.luc-table-row')
+  const toggle = firstRow.querySelector('.luc-session-toggle')
+  await click(app, toggle)
+  check('expanded row shows detail row', root.querySelectorAll('.luc-detail-row').length === 1)
+  eq('toggle aria-expanded is true', toggle.getAttribute('aria-expanded'), 'true')
+  const detailText = textOf(root.querySelector('.luc-detail-row'))
+  check('detail shows token/cost breakdown and facts', detailText.includes('Token 与费用分项') && detailText.includes('会话档案') && detailText.includes('未缓存输入') && detailText.includes('合计'))
+  check('detail shows session id and model', detailText.includes(targetSession.id) && detailText.includes(targetSession.model))
+  const openBtn = root.querySelector('.luc-open-session')
+  check('detail has open-session action', Boolean(openBtn) && openBtn.textContent.includes('打开会话'))
+  await click(app, openBtn)
+  eq('open session delegates to uiWorkspace', app.ui.opened, targetSession.id)
+  await click(app, toggle)
+  eq('collapsing removes detail row', root.querySelectorAll('.luc-detail-row').length, 0)
+
+  // Trend metric toggle: peak, footer and formatters must all follow the active metric.
+  const trendTokenBtn = btnText(root.querySelector('.luc-trend-card'), '.luc-seg-btn', 'Token')
+  await click(app, trendTokenBtn)
+  eq('trend toggle switches to tokens', trendTokenBtn.getAttribute('aria-pressed'), 'true')
+  eq('token bars all rendered with token styling', root.querySelectorAll('.luc-trend-card .luc-bar-token').length, all.days.length)
+  const tokenPeak = all.days.reduce((a, b) => b.tokens > a.tokens ? b : a)
+  const tokenAvg = all.stats.tokens.totalTokens / all.days.length
+  const tokenFooter = textOf(root.querySelector('.luc-chart-footer'))
+  check('token-mode footer uses token average and token peak, never currency', tokenFooter.includes(`自然日日均 ${compact(tokenAvg)} tok`) && tokenFooter.includes(`单日最高 ${tokenPeak.date} · ${compact(tokenPeak.tokens)} tok`) && !tokenFooter.includes('¥'), tokenFooter)
+  check('token-mode default readout is the token peak, not the cost peak', textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值') && textOf(root.querySelector('.luc-chart-readout')).includes(tokenPeak.date), textOf(root.querySelector('.luc-chart-readout')))
+  const tokenPeakCol = root.querySelector('.luc-trend-card .luc-bar-col[data-date="' + tokenPeak.date + '"]')
+  await hover(app, tokenPeakCol, 'mouseover')
+  check('hovering a day updates chart readout without peak prefix', textOf(root.querySelector('.luc-chart-readout')).includes(tokenPeak.date) && !textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值'))
+  await hover(app, tokenPeakCol, 'mouseout')
+  check('leaving a bar restores the token peak readout', textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值') && textOf(root.querySelector('.luc-chart-readout')).includes(tokenPeak.date))
+
+  // Keyboard access + pinning on the trend bars.
+  const latestDay = all.days[all.days.length - 1]
+  const latestCol = root.querySelector('.luc-trend-card .luc-bar-col[data-date="' + latestDay.date + '"]')
+  await focusElement(app, latestCol)
+  check('focusing a bar via keyboard shows that day in the readout', textOf(root.querySelector('.luc-chart-readout')).includes(latestDay.date) && !textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值'), textOf(root.querySelector('.luc-chart-readout')))
+  await keyDown(app, latestCol, 'Enter')
+  eq('Enter toggles a bar pinned state', latestCol.getAttribute('aria-pressed'), 'true')
+  await act(async () => { latestCol.blur(); await delay(25) })
+  const pinnedReadout = textOf(root.querySelector('.luc-chart-readout'))
+  check('pinned bar keeps its readout after blur', latestCol.getAttribute('aria-pressed') === 'true' && pinnedReadout.includes(latestDay.date), pinnedReadout)
+  check('pinned bar is labeled 已固定, never 峰值', pinnedReadout.startsWith('已固定') && !pinnedReadout.startsWith('峰值'), pinnedReadout)
+  await click(app, latestCol)
+  eq('clicking the pinned bar unpins it', latestCol.getAttribute('aria-pressed'), 'false')
+  check('unpinning restores the token peak label', textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值') && textOf(root.querySelector('.luc-chart-readout')).includes(tokenPeak.date))
+
+  // Composition toggle.
+  const mixTokenBtn = btnText(root.querySelector('.luc-mix-card'), '.luc-seg-btn', 'Token 构成')
+  await click(app, mixTokenBtn)
+  eq('composition toggle switches to tokens', mixTokenBtn.getAttribute('aria-pressed'), 'true')
+  eq('donut centre shows compact token total', root.querySelector('.luc-donut-value').textContent, compact(all.stats.tokens.totalTokens))
+
+  // Heatmap hover readout.
+  const heatBefore = root.querySelector('.luc-heat-readout').textContent
+  const heatCells = root.querySelectorAll('.luc-heat-cell-filled')
+  await hover(app, heatCells[0], 'mouseover')
+  const heatAfter = root.querySelector('.luc-heat-readout').textContent
+  check('hovering a heat cell shows its exact label', heatAfter === heatCells[0].getAttribute('aria-label'), heatAfter + ' vs ' + heatCells[0].getAttribute('aria-label'))
+  await hover(app, root.querySelector('.luc-heat-grid'), 'mouseout')
+  eq('leaving the heatmap restores busiest readout', root.querySelector('.luc-heat-readout').textContent, heatBefore)
+  // Keyboard: focused cells show their label, arrows move focus inside the roving tab stop, and blur restores the overview.
+  const topIndex = all.heatmap.costNano.reduce((best, value, index) => value > all.heatmap.costNano[best] ? index : best, 0)
+  const topCell = root.querySelector('.luc-heat-cell[data-heat-index="' + topIndex + '"]')
+  await focusElement(app, topCell)
+  eq('focusing a heat cell updates the readout', root.querySelector('.luc-heat-readout').textContent, topCell.getAttribute('aria-label'))
+  eq('focused heat cell becomes the roving tab stop', topCell.getAttribute('tabindex'), '0')
+  await keyDown(app, topCell, 'ArrowRight')
+  const rightIndex = Math.floor(topIndex / 24) * 24 + Math.min(23, topIndex % 24 + 1)
+  const rightCell = root.querySelector('.luc-heat-cell[data-heat-index="' + rightIndex + '"]')
+  check('ArrowRight moves focus to the next cell and updates the readout', dom.window.document.activeElement === rightCell && root.querySelector('.luc-heat-readout').textContent === rightCell.getAttribute('aria-label'), root.querySelector('.luc-heat-readout').textContent)
+  if (rightIndex !== topIndex) eq('previous roving cell becomes untabbable', topCell.getAttribute('tabindex'), '-1')
+  await act(async () => { dom.window.document.activeElement.blur(); await delay(25) })
+  eq('blurring the heatmap restores the busiest readout', root.querySelector('.luc-heat-readout').textContent, heatBefore)
+
+  // Range switch fetches range=7d and recomputes the dashboard.
+  const range7 = btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', '近 7 天')
+  await click(app, range7)
+  await flush(60)
+  check('switching range requests range=7d', app.fetchCalls.some((c) => c.url.includes('range=7d')))
+  eq('range 7d active state', range7.getAttribute('aria-pressed'), 'true')
+  eq('7d total cost rendered', root.querySelector('.luc-hero-value').textContent, yuan(snaps['7d'].stats.costNano))
+  eq('7d table rows match snapshot', root.querySelectorAll('.luc-table-row').length, snaps['7d'].sessions.length)
+  eq('7d chart bars = 7 days', root.querySelectorAll('.luc-bar-col').length, 7)
+  check('7d range summary updated', root.querySelector('.luc-toolbar-range').textContent.includes(snaps['7d'].range.startDate))
+  // Reset search/filter state after range switch (already empty), and range 30d.
+  const range30 = btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', '近 30 天')
+  await click(app, range30)
+  await flush(60)
+  check('switching range requests range=30d', app.fetchCalls.some((c) => c.url.includes('range=30d')))
+  eq('30d table rows match snapshot', root.querySelectorAll('.luc-table-row').length, snaps['30d'].sessions.length)
+  eq('30d chart bars = 30 days', root.querySelectorAll('.luc-bar-col').length, 30)
+  // Back to all (cached; may or may not fetch, but values must be right).
+  const rangeAll = btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', '全部')
+  await click(app, rangeAll)
+  await flush(60)
+  eq('returning to all restores all-time rows', root.querySelectorAll('.luc-table-row').length, all.sessions.length)
+  eq('returning to all restores all-time cost', root.querySelector('.luc-hero-value').textContent, yuan(all.stats.costNano))
+  eq('no missing keys after interactions', app.missing.size, 0)
+  eq('no React console errors after interactions', consoleErrors.length, 0)
+  await cleanupApp(app)
+}
+
+// ------------------------------------------------------------------ 3. stale warning + successful refresh
+{
+  const fetchState = makeFetch()
+  const app = await makeApp({ fetchState })
+  const view = await renderSlot(app, 'main')
+  const root = view.container
+  const trailingView = await renderSlot(app, 'sidebar.panellist.trailing', { wide: true, active: false })
+  await flush()
+  check('initial no warning banner', !root.querySelector('.luc-banner'))
+  eq('sidebar cost healthy before failure', trailingView.container.querySelector('[data-luc-sidebar-cost]').textContent, '全部 · ' + yuan(all.stats.costNano))
+  const beforeCalls = app.fetchCalls.length
+  fetchState.setFailing(true)
+  await click(app, root.querySelector('.luc-refresh'))
+  await flush(50)
+  check('refresh request carries refresh=1', app.fetchCalls.slice(beforeCalls).some((c) => c.url.includes('refresh=1')))
+  check('stale warning shown after failed refresh', root.querySelector('.luc-banner') && textOf(root.querySelector('.luc-banner')).includes('刷新失败'), textOf(root.querySelector('.luc-banner') || root).slice(0, 200))
+  eq('previous cost remains visible while stale', root.querySelector('.luc-hero-value').textContent, yuan(snaps.all.stats.costNano))
+  check('header sync dot turns to warning colour when stale', root.querySelector('.luc-synced-dot').className.includes('luc-synced-dot-busy'))
+  const staleCost = trailingView.container.querySelector('[data-luc-sidebar-cost]')
+  check('sidebar trailing visibly marks stale data', staleCost.hasAttribute('data-luc-sidebar-stale') && staleCost.textContent.startsWith('! 全部 · ') && staleCost.textContent.includes(yuan(all.stats.costNano)), staleCost.textContent)
+  check('sidebar trailing tooltip/accessible name explains stale data', staleCost.title.includes('刷新失败') && staleCost.getAttribute('aria-label').includes('刷新失败') && staleCost.getAttribute('aria-label').includes(yuan(all.stats.costNano)), staleCost.title)
+  await click(app, root.querySelector('.luc-display-trigger'))
+  eq('open display preview mirrors the stale badge including its marker', root.querySelector('[data-luc-display-preview]').textContent, staleCost.textContent)
+  check('stale preview visibly and semantically warns', root.querySelector('[data-luc-display-preview]').textContent.startsWith('! 全部 · '))
+  await act(async () => {
+    dom.window.document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await delay(25)
+  })
+  fetchState.setFailing(false)
+  await click(app, root.querySelector('.luc-refresh'))
+  await flush(50)
+  check('successful refresh clears warning', !root.querySelector('.luc-banner'))
+  check('refresh button not disabled after completion', root.querySelector('.luc-refresh').disabled === false)
+  check('successful refresh removes stale marker from sidebar', !trailingView.container.querySelector('[data-luc-sidebar-cost]').hasAttribute('data-luc-sidebar-stale') && trailingView.container.querySelector('[data-luc-sidebar-cost]').textContent === '全部 · ' + yuan(all.stats.costNano))
+  check('header sync dot returns to normal', !root.querySelector('.luc-synced-dot').className.includes('luc-synced-dot-busy'))
+  await click(app, root.querySelector('.luc-display-trigger'))
+  check('display preview clears stale marker after recovery', root.querySelector('[data-luc-display-preview]').textContent === '全部 · ' + yuan(all.stats.costNano) && !root.querySelector('[data-luc-display-preview]').textContent.startsWith('!'))
+  await cleanupApp(app)
+}
+
+// ------------------------------------------------------------------ 4. initial failure → error card → retry success
+{
+  const fetchState = makeFetch({ fail: true })
+  const app = await makeApp({ fetchState })
+  const view = await renderSlot(app, 'main')
+  const root = view.container
+  await flush(50)
+  check('initial failure renders error card', Boolean(root.querySelector('.luc-state-error')))
+  check('error copy explains logs are untouched', textOf(root.querySelector('.luc-state-error')).includes('会话日志没有被修改'))
+  check('header sync indicator does not claim success on error', root.querySelector('.luc-synced').textContent === '')
+  fetchState.setFailing(false)
+  const retry = btnText(root, '.luc-state-error button', '重试')
+  await click(app, retry)
+  await flush(60)
+  check('retry loads dashboard after failure', Boolean(root.querySelector('.luc-hero-grid')))
+  check('error card removed after retry', !root.querySelector('.luc-state-error'))
+  eq('tokens shown after retry', root.querySelector('.luc-kpi-value').textContent, compact(all.stats.tokens.totalTokens))
+  await cleanupApp(app)
+}
+
+// ------------------------------------------------------------------ 5. customizable sidebar badge + persisted display preferences
+{
+  const app = await makeApp()
+  const mainView = await renderSlot(app, 'main')
+  const root = mainView.container
+  const trailingView = await renderSlot(app, 'sidebar.panellist.trailing', { wide: true, active: false })
+  await flush()
+
+  const costEl = () => trailingView.container.querySelector('[data-luc-sidebar-cost]')
+  const details = () => root.querySelector('details.luc-display-settings')
+  const trigger = () => root.querySelector('.luc-display-trigger')
+  const popover = () => root.querySelector('.luc-display-popover')
+  const preview = () => popover().querySelector('[data-luc-display-preview]')
+  const valueButton = (rowLabel, text) => {
+    const row = Array.from(popover().querySelectorAll('.luc-display-row'))
+      .find((el) => el.querySelector('.luc-display-label').textContent === rowLabel)
+    return row ? btnText(row, '.luc-seg-btn', text) : null
+  }
+  const dateInputs = () => Array.from(popover().querySelectorAll('.luc-display-date-input'))
+  const stored = () => JSON.parse(dom.window.localStorage.getItem('dsh.localUsageCost.sidebarDisplay.v1') || 'null')
+  const endDate = all.range.endDate
+  const start7 = shiftDateForTest(endDate, -6)
+  const start30 = shiftDateForTest(endDate, -29)
+  const sumDays = (from, to) => all.days
+    .filter((day) => day.date >= from && day.date <= to)
+    .reduce((acc, day) => ({ costNano: acc.costNano + day.costNano, tokens: acc.tokens + day.tokens }), { costNano: 0, tokens: 0 })
+
+  eq('customization shares one all snapshot fetch', app.fetchCalls.filter((c) => c.url === '/dsh-local-usage/snapshot?range=all').length, 1)
+  eq('default badge includes visible range and cost', costEl().textContent, '全部 · ' + yuan(all.stats.costNano))
+  eq('default display preferences are not persisted until changed', dom.window.localStorage.getItem('dsh.localUsageCost.sidebarDisplay.v1'), null)
+  check('display settings start closed', details() && details().open === false)
+  check('header trigger action label summarizes default sidebar display', trigger().textContent.includes('自定义角标') && trigger().textContent.includes('全部 · 费用'), trigger().textContent)
+  eq('trigger accessible name keeps label and state when the visual label is hidden on narrow screens', trigger().getAttribute('aria-label'), '自定义角标：全部 · 费用')
+
+  await click(app, trigger())
+  check('clicking trigger opens the display popover', details().open === true)
+  check('popover names the sidebar badge and explains scope', textOf(popover()).includes('侧边栏角标') && textOf(popover()).includes('只改变侧边栏入口的角标') && textOf(popover()).includes('看板自己的时间范围仍由上方工具栏单独控制'))
+  const costBtn = valueButton('显示指标', '费用')
+  const tokenBtn = valueButton('显示指标', 'Token')
+  check('metric options rendered', Boolean(costBtn) && Boolean(tokenBtn))
+  eq('cost metric selected by default', costBtn.getAttribute('aria-pressed'), 'true')
+  await click(app, tokenBtn)
+  eq('Token metric selected', tokenBtn.getAttribute('aria-pressed'), 'true')
+  eq('Token metric changes sidebar badge from currency to tokens', costEl().textContent, '全部 · ' + compact(all.stats.tokens.totalTokens) + ' tok')
+  eq('sidebar badge data attribute records token metric', costEl().getAttribute('data-luc-sidebar-metric'), 'tokens')
+  check('token badge title gives compact + exact tokens and estimate caveat', costEl().title.includes('Token 用量：' + compact(all.stats.tokens.totalTokens) + '（精确 ' + all.stats.tokens.totalTokens.toLocaleString('en-US') + ' tokens）') && costEl().title.includes('不是实际账单'), costEl().title)
+  check('header trigger summary follows metric', trigger().textContent.includes('全部 · Token'), trigger().textContent)
+  eq('popover preview matches the sidebar badge', preview().textContent, costEl().textContent)
+  eq('token metric persisted to localStorage', stored().metric, 'tokens')
+  eq('stored range defaults to all', stored().range, 'all')
+
+  // 7d / 30d are computed client-side from the all-range day ledger and must reconcile with host snapshots.
+  const seven = sumDays(start7, endDate)
+  const thirty = sumDays(start30, endDate)
+  check('sidebar 7d ledger sum reconciles with host 7d snapshot', seven.tokens === snaps['7d'].stats.tokens.totalTokens && seven.costNano === snaps['7d'].stats.costNano, JSON.stringify({ seven, hostTokens: snaps['7d'].stats.tokens.totalTokens, hostCost: snaps['7d'].stats.costNano }))
+  check('sidebar 30d ledger sum reconciles with host 30d snapshot', thirty.tokens === snaps['30d'].stats.tokens.totalTokens && thirty.costNano === snaps['30d'].stats.costNano, JSON.stringify({ thirty, hostTokens: snaps['30d'].stats.tokens.totalTokens, hostCost: snaps['30d'].stats.costNano }))
+
+  await click(app, valueButton('统计范围', '近 7 天'))
+  eq('7d token badge shows range + tokens', costEl().textContent, '近7天 · ' + compact(seven.tokens) + ' tok')
+  eq('sidebar badge data attribute records 7d', costEl().getAttribute('data-luc-sidebar-range'), '7d')
+  check('7d badge title has range name, both dates and token value', costEl().title.includes('范围：近 7 天（' + start7 + ' → ' + endDate + '，北京时间）') && costEl().title.includes('Token 用量：' + compact(seven.tokens)), costEl().title)
+  eq('popover preview follows 7d selection', preview().textContent, costEl().textContent)
+
+  await click(app, valueButton('统计范围', '近 30 天'))
+  eq('30d token badge shows range + tokens', costEl().textContent, '近30天 · ' + compact(thirty.tokens) + ' tok')
+  eq('preferences persisted range 30d', stored().range, '30d')
+  await click(app, valueButton('显示指标', '费用'))
+  eq('30d cost badge shows range + estimated cost', costEl().textContent, '近30天 · ' + yuan(thirty.costNano))
+  check('30d cost badge title gives estimated cost and caveat', costEl().title.includes('估算费用：' + yuan(thirty.costNano)) && costEl().title.includes('按 DeepSeek 公开牌价估算，不是实际账单'), costEl().title)
+
+  // Custom inclusive Beijing-date range.
+  await click(app, valueButton('统计范围', '自定义'))
+  const allSummary = sumDays(all.range.startDate, endDate)
+  const fullLabel = compactDatesForTest(all.range.startDate, endDate)
+  check('choosing custom reveals two date inputs prefilled with the available range', dateInputs().length === 2 && dateInputs()[0].value === all.range.startDate && dateInputs()[1].value === endDate, dateInputs().map((d) => d.value).join(','))
+  check('custom date inputs are bounded to recorded coverage', dateInputs().every((input) => input.getAttribute('min') === all.range.startDate && input.getAttribute('max') === endDate))
+  eq('custom mode initially covers the full available range', costEl().textContent, fullLabel + ' · ' + yuan(allSummary.costNano))
+  const fromDate = all.days[2].date
+  const toDate = all.days[9].date
+  const custom = sumDays(fromDate, toDate)
+  const customLabel = compactDatesForTest(fromDate, toDate)
+  await typeInput(app, dateInputs()[0], fromDate)
+  await typeInput(app, dateInputs()[1], toDate)
+  eq('custom start/end dates update the badge with compact range + cost', costEl().textContent, customLabel + ' · ' + yuan(custom.costNano))
+  eq('popover preview follows custom dates', preview().textContent, costEl().textContent)
+  eq('custom range stored in localStorage', stored().range + ':' + stored().from + ':' + stored().to, 'custom:' + fromDate + ':' + toDate)
+  check('custom badge title names the custom range and both dates', costEl().title.includes('范围：自定义（' + fromDate + ' → ' + toDate + '，北京时间）') && costEl().title.includes('估算费用：' + yuan(custom.costNano)), costEl().title)
+
+  // Invalid ordering is rejected without corrupting the last valid badge/preferences.
+  await typeInput(app, dateInputs()[0], all.days[20].date)
+  const badAlert = popover().querySelector('[role="alert"]')
+  check('start date after end date shows an inline error', Boolean(badAlert) && badAlert.textContent.includes('开始日期不能晚于结束日期'), badAlert ? badAlert.textContent : 'no alert')
+  check('invalid date inputs are tied to the alert for assistive tech', Boolean(badAlert) && badAlert.id === 'luc-display-date-error' && dateInputs().every((input) => input.getAttribute('aria-invalid') === 'true' && input.getAttribute('aria-describedby') === 'luc-display-date-error'))
+  eq('invalid custom range keeps last valid badge', costEl().textContent, customLabel + ' · ' + yuan(custom.costNano))
+  eq('invalid custom range is not persisted', stored().from, fromDate)
+  await typeInput(app, dateInputs()[0], '')
+  check('clearing a custom date shows an incomplete-date error', Boolean(popover().querySelector('[role="alert"]')) && popover().querySelector('[role="alert"]').textContent.includes('完整的开始日期和结束日期'))
+  eq('incomplete dates do not overwrite saved range', stored().from, fromDate)
+  await typeInput(app, dateInputs()[0], fromDate)
+  check('fixing the custom dates clears the error', !popover().querySelector('[role="alert"]'))
+  check('fixing the custom dates clears input invalid/describedby state', dateInputs().every((input) => input.getAttribute('aria-invalid') === null && input.getAttribute('aria-describedby') === null))
+  eq('fixed custom dates restore the expected badge', costEl().textContent, customLabel + ' · ' + yuan(custom.costNano))
+
+  // Dates outside the recorded coverage are rejected rather than silently reporting a partial/zero total.
+  const beforeCoverage = shiftDateForTest(all.range.startDate, -1)
+  await typeInput(app, dateInputs()[0], beforeCoverage)
+  let coverageAlert = popover().querySelector('[role="alert"]')
+  check('start date before recorded coverage is rejected with the coverage range', Boolean(coverageAlert) && coverageAlert.textContent.includes(`自定义日期需在已有记录范围内：${all.range.startDate} 至 ${endDate}`), coverageAlert ? coverageAlert.textContent : 'no alert')
+  eq('out-of-coverage start keeps last valid badge', costEl().textContent, customLabel + ' · ' + yuan(custom.costNano))
+  eq('out-of-coverage start is not persisted', stored().from, fromDate)
+  check('out-of-coverage start marks both inputs invalid for AT', dateInputs().every((input) => input.getAttribute('aria-invalid') === 'true' && input.getAttribute('aria-describedby') === 'luc-display-date-error'))
+  await typeInput(app, dateInputs()[0], fromDate)
+  check('restoring the start date clears the coverage error', !popover().querySelector('[role="alert"]'))
+  const afterCoverage = shiftDateForTest(endDate, 1)
+  await typeInput(app, dateInputs()[1], afterCoverage)
+  coverageAlert = popover().querySelector('[role="alert"]')
+  check('end date after recorded coverage is rejected with the coverage range', Boolean(coverageAlert) && coverageAlert.textContent.includes(`自定义日期需在已有记录范围内：${all.range.startDate} 至 ${endDate}`), coverageAlert ? coverageAlert.textContent : 'no alert')
+  eq('out-of-coverage end keeps last valid badge', costEl().textContent, customLabel + ' · ' + yuan(custom.costNano))
+  eq('out-of-coverage end is not persisted', stored().to, toDate)
+  await typeInput(app, dateInputs()[1], toDate)
+  check('restoring the end date clears the coverage error', !popover().querySelector('[role="alert"]'))
+
+  // Switch the custom range to tokens, then verify persistence across a fresh app instance.
+  await click(app, valueButton('显示指标', 'Token'))
+  const customTokenText = customLabel + ' · ' + compact(custom.tokens) + ' tok'
+  eq('custom-range token badge shows compact range + tokens', costEl().textContent, customTokenText)
+
+  // Outside pointerdown and Escape close the popover.
+  await act(async () => {
+    dom.window.document.body.dispatchEvent(new dom.window.Event('pointerdown', { bubbles: true }))
+    await delay(25)
+  })
+  eq('outside pointerdown closes the display popover', details().open, false)
+  await click(app, trigger())
+  eq('trigger reopens the popover', details().open, true)
+  await act(async () => {
+    dom.window.document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await delay(25)
+  })
+  eq('Escape closes the display popover', details().open, false)
+  check('Escape returns focus to the trigger', dom.window.document.activeElement === trigger())
+  eq('no missing locale keys in customization test', app.missing.size, 0)
+  eq('no React errors in customization test', consoleErrors.length, 0)
+  await cleanupApp(app)
+
+  // A fresh page/app boot restores the metric + custom date range + tokens from localStorage.
+  const app2 = await makeApp({ keepStorage: true })
+  const trailing2 = await renderSlot(app2, 'sidebar.panellist.trailing', { wide: true, active: false })
+  const main2 = await renderSlot(app2, 'main')
+  await flush()
+  const cost2 = trailing2.container.querySelector('[data-luc-sidebar-cost]')
+  eq('persisted custom token badge restored after reload', cost2.textContent, customTokenText)
+  eq('persisted metric/range attrs restored', cost2.getAttribute('data-luc-sidebar-metric') + ':' + cost2.getAttribute('data-luc-sidebar-range'), 'tokens:custom')
+  check('persisted trigger summary restored', main2.container.querySelector('.luc-display-trigger').textContent.includes(customLabel + ' · Token'))
+  eq('persisted settings do not trigger an extra all fetch on mount', app2.fetchCalls.filter((c) => c.url === '/dsh-local-usage/snapshot?range=all').length, 1)
+  await cleanupApp(app2)
+
+  // Invalid stored custom dates fall back to the full default, not a broken or partially applied custom range.
+  dom.window.localStorage.setItem('dsh.localUsageCost.sidebarDisplay.v1', JSON.stringify({ metric: 'tokens', range: 'custom', from: '2026-12-17', to: '2026-12-01' }))
+  const appInvalid = await makeApp({ keepStorage: true })
+  const trailingInvalid = await renderSlot(appInvalid, 'sidebar.panellist.trailing', { wide: true, active: false })
+  await flush()
+  const invalidCost = trailingInvalid.container.querySelector('[data-luc-sidebar-cost]')
+  eq('invalid stored custom range falls back to all-time cost default', invalidCost.textContent, '全部 · ' + yuan(all.stats.costNano))
+  eq('invalid stored custom range resets metric and range attributes', invalidCost.getAttribute('data-luc-sidebar-metric') + ':' + invalidCost.getAttribute('data-luc-sidebar-range'), 'cost:all')
+  await cleanupApp(appInvalid)
+
+  // A valid stored custom range that falls outside current coverage must not silently present a partial/zero sum.
+  const outsideFrom = shiftDateForTest(all.range.startDate, -12)
+  const outsideTo = shiftDateForTest(all.range.startDate, -7)
+  const outsideLabel = compactDatesForTest(outsideFrom, outsideTo)
+  dom.window.localStorage.setItem('dsh.localUsageCost.sidebarDisplay.v1', JSON.stringify({ metric: 'tokens', range: 'custom', from: outsideFrom, to: outsideTo }))
+  const appOutside = await makeApp({ keepStorage: true })
+  const trailingOutside = await renderSlot(appOutside, 'sidebar.panellist.trailing', { wide: true, active: false })
+  const mainOutside = await renderSlot(appOutside, 'main')
+  await flush()
+  const outsideCost = trailingOutside.container.querySelector('[data-luc-sidebar-cost]')
+  eq('stored custom range outside coverage shows em dash instead of partial/zero tokens', outsideCost.textContent, outsideLabel + ' · —')
+  check('out-of-coverage badge explains the recorded range instead of quoting a total', outsideCost.title.includes(`自定义范围超出已有记录（${all.range.startDate} 至 ${endDate}），角标暂显示 —`) && !outsideCost.title.includes('Token 用量：'), outsideCost.title)
+  await click(appOutside, mainOutside.container.querySelector('.luc-display-trigger'))
+  check('settings panel flags saved out-of-coverage dates and explains coverage', textOf(mainOutside.container.querySelector('.luc-display-popover')).includes(`自定义范围超出已有记录（${all.range.startDate} 至 ${endDate}），角标暂显示 —`))
+  eq('settings preview also shows em dash for out-of-coverage custom range', mainOutside.container.querySelector('[data-luc-display-preview]').textContent, outsideLabel + ' · —')
+  check('out-of-coverage date inputs expose aria-invalid/describedby', Array.from(mainOutside.container.querySelectorAll('.luc-display-date-input')).every((input) => input.getAttribute('aria-invalid') === 'true' && input.getAttribute('aria-describedby') === 'luc-display-date-error'))
+  await cleanupApp(appOutside)
+
+  // Corrupt storage falls back to safe defaults instead of breaking the sidebar.
+  dom.window.localStorage.setItem('dsh.localUsageCost.sidebarDisplay.v1', '{broken json')
+  const app3 = await makeApp({ keepStorage: true })
+  const trailing3 = await renderSlot(app3, 'sidebar.panellist.trailing', { wide: true, active: false })
+  await flush()
+  eq('malformed display preferences fall back to all-time cost', trailing3.container.querySelector('[data-luc-sidebar-cost]').textContent, '全部 · ' + yuan(all.stats.costNano))
+  await cleanupApp(app3)
+}
+
+
+// ------------------------------------------------------------------ 6b. synthetic drilldown regressions
+{
+  // Deliberately make the cost peak and token peak different, and give one
+  // session two contributing models while keeping a single primary model.
+  const mixed = JSON.parse(JSON.stringify(snaps.all))
+  const firstDay = mixed.days[0]
+  const secondDay = mixed.days[1]
+  firstDay.costNano = 1e12 // ¥1000
+  firstDay.tokens = 100
+  secondDay.costNano = 1
+  secondDay.tokens = 1e9
+  mixed.stats.costNano = mixed.days.reduce((sum, day) => sum + day.costNano, 0)
+  mixed.stats.tokens.totalTokens = mixed.days.reduce((sum, day) => sum + day.tokens, 0)
+
+  const multi = mixed.sessions[0]
+  const secondaryKey = 'fake-provider::deepseek-v4-pro'
+  const primary = {
+    key: multi.modelKey, provider: multi.provider, model: multi.model,
+    family: multi.family || 'flash', costNano: multi.costNano, totalTokens: multi.tokens.totalTokens,
+  }
+  const secondary = {
+    key: secondaryKey, provider: 'fake-provider', model: 'deepseek-v4-pro', family: 'pro',
+    costNano: 1, totalTokens: 10,
+  }
+  multi.models = [primary, secondary]
+  multi.modelKeys = [primary.key, secondaryKey]
+  multi.mixedModels = true
+  mixed.models.push({
+    ...secondary, sessions: 1, requests: 1,
+    tokens: { uncachedInputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 9, reasoningTokens: 0, totalTokens: 10 },
+  })
+
+  const fetchState = makeFetch()
+  fetchState.fetchImpl.handler = async () => {
+    const payload = JSON.parse(JSON.stringify(mixed))
+    payload.generatedAt = Date.now()
+    return { ok: true, status: 200, async json() { return payload } }
+  }
+  const app = await makeApp({ fetchState })
+  const view = await renderSlot(app, 'main')
+  const root = view.container
+  await flush()
+
+  check('cost mode readout starts from the cost peak day', textOf(root.querySelector('.luc-chart-readout')).includes(firstDay.date) && textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值'), textOf(root.querySelector('.luc-chart-readout')))
+  await click(app, btnText(root.querySelector('.luc-trend-card'), '.luc-seg-btn', 'Token'))
+  const switchedReadout = textOf(root.querySelector('.luc-chart-readout'))
+  const switchedFooter = textOf(root.querySelector('.luc-chart-footer'))
+  check('token mode switches the peak readout to the token peak day, not the cost peak day', switchedReadout.startsWith('峰值') && switchedReadout.includes(secondDay.date) && !switchedReadout.includes(firstDay.date), switchedReadout)
+  check('token mode footer uses token average and token peak and never currency', switchedFooter.includes(`自然日日均 ${compact(mixed.stats.tokens.totalTokens / mixed.days.length)} tok`) && switchedFooter.includes(`单日最高 ${secondDay.date} · ${compact(secondDay.tokens)} tok`) && !switchedFooter.includes('¥'), switchedFooter)
+
+  const proButton = Array.from(root.querySelectorAll('.luc-rank-card')[0].querySelectorAll('.luc-rank-row')).find((el) => el.textContent.includes('deepseek-v4-pro'))
+  check('secondary model row rendered', Boolean(proButton))
+  await click(app, proButton)
+  eq('model filter uses contributed modelKeys instead of only the primary model', root.querySelectorAll('.luc-table-row').length, 1)
+  eq('mixed-model session remains visible under its secondary model', root.querySelector('.luc-table-row .luc-session-title-text').textContent, multi.title)
+  check('mixed-model row says how many models contributed', textOf(root.querySelector('.luc-table-row')).includes('共 2 个模型') || Array.from(root.querySelectorAll('.luc-table-row')).some((row) => textOf(row).includes('共 2 个模型')))
+  // Removing the model filter and searching the secondary model's name must also find the session.
+  await click(app, proButton)
+  await typeInput(app, root.querySelector('.luc-search-input'), 'fake-provider')
+  eq('search matches a mixed-model session by its secondary model name', root.querySelectorAll('.luc-table-row').length, 1)
+  eq('search hit is the mixed-model session', root.querySelector('.luc-table-row .luc-session-title-text').textContent, multi.title)
+  eq('no missing keys in synthetic regression pass', app.missing.size, 0)
+  eq('no errors in synthetic regression pass', consoleErrors.length, 0)
+  await cleanupApp(app)
+}
+
+// ------------------------------------------------------------------ 7. English locale renders without missing keys
+{
+  const app = await makeApp({ locale: 'en' })
+  const view = await renderSlot(app, 'main')
+  const trailing = await renderSlot(app, 'sidebar.panellist.trailing', { wide: true, active: false })
+  await flush()
+  const text = textOf(view.container)
+  check('English dashboard title', view.container.querySelector('.luc-title').textContent === 'Usage & cost')
+  check('English KPI copy', text.includes('Estimated total cost') && text.includes('Total tokens') && text.includes('Cache hit rate') && text.includes('Sessions & calls'))
+  check('English chart/composition copy', text.includes('Spend trend') && text.includes('Where it goes') && text.includes('Session ledger'))
+  eq('English sidebar badge shows range + cost', trailing.container.querySelector('[data-luc-sidebar-cost]').textContent, 'All · ' + yuan(all.stats.costNano))
+  check('English display settings trigger', view.container.querySelector('.luc-display-trigger').textContent.includes('Customize badge') && view.container.querySelector('.luc-display-trigger').textContent.includes('All · Cost'))
+  await click(app, view.container.querySelector('.luc-display-trigger'))
+  const settingsText = textOf(view.container.querySelector('.luc-display-popover'))
+  check('English customization panel copy', settingsText.includes('Sidebar badge') && settingsText.includes('Metric') && settingsText.includes('Period') && settingsText.includes('Custom') && settingsText.includes('Badge preview') && settingsText.includes('Changes only the sidebar badge'))
+  await click(app, btnText(view.container.querySelector('.luc-display-popover'), '.luc-seg-btn', 'Tokens'))
+  eq('English token badge shows range + tokens', trailing.container.querySelector('[data-luc-sidebar-cost]').textContent, 'All · ' + compact(all.stats.tokens.totalTokens) + ' tok')
+  check('English token trigger summary', view.container.querySelector('.luc-display-trigger').textContent.includes('All · Tokens'))
+  await click(app, btnText(view.container.querySelector('.luc-display-popover'), '.luc-seg-btn', 'Custom'))
+  check('English custom date fields', textOf(view.container.querySelector('.luc-display-popover')).includes('Start date') && textOf(view.container.querySelector('.luc-display-popover')).includes('End date'))
+  eq('no missing English keys', app.missing.size, 0)
+  eq('no errors in English render', consoleErrors.length, 0)
+  await cleanupApp(app)
+}
+
+console.log(`client checks: ${checks - failures}/${checks} passed`)
+if (failures > 0) { console.log('FAILURES', failures); process.exit(1) }
+console.log('CLIENT TESTS PASSED')

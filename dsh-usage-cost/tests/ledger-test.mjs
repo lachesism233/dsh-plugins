@@ -1,0 +1,352 @@
+// Pure ledger tests: pricing, fold semantics, range aggregates, and invariants on the real corpus.
+import fs from 'node:fs'
+import path from 'node:path'
+import zlib from 'node:zlib'
+import {
+  PRICING,
+  applyEvent,
+  applyHeader,
+  beijingDate,
+  buildSnapshot,
+  costNanoFor,
+  createLedger,
+  isPeakTime,
+  priceUsage,
+  pricingFamily,
+  rangeWindow,
+} from '../ledger.js'
+
+let failures = 0
+let checks = 0
+function check(name, cond, detail = '') {
+  checks++
+  if (!cond) { failures++; console.log('FAIL', name, detail ? ':: ' + detail : '') }
+}
+function eq(name, actual, expected) {
+  const ok = Object.is(actual, expected) || (typeof actual === 'number' && typeof expected === 'number' && Math.abs(actual - expected) < 1e-9)
+  check(name + ' [' + actual + ']', ok, 'expected ' + expected)
+}
+const bj = (s) => Date.parse(s + '+08:00')
+
+// ------------------------------------------------------------------ pricing helpers
+eq('peak Thu 10:00', isPeakTime(bj('2026-12-17T10:00:00')), true)
+eq('offpeak Thu 12:00', isPeakTime(bj('2026-12-17T12:00:00')), false)
+eq('peak Thu 14:00', isPeakTime(bj('2026-12-17T14:00:00')), true)
+eq('offpeak Thu 18:00', isPeakTime(bj('2026-12-17T18:00:00')), false)
+eq('offpeak Thu 20:00', isPeakTime(bj('2026-12-17T20:00:00')), false)
+eq('offpeak Sat 10:00', isPeakTime(bj('2026-12-19T10:00:00')), false)
+eq('offpeak holiday 2026-10-01 10:00', isPeakTime(bj('2026-10-01T10:00:00')), false)
+eq('peak Fri 2026-12-18 09:00', isPeakTime(bj('2026-12-18T09:00:00')), true)
+eq('peak 2026-10-08 10:00 (after holiday)', isPeakTime(bj('2026-10-08T10:00:00')), true)
+eq('flash family', pricingFamily('deepseek-v4.1-flash'), 'flash')
+eq('pro family', pricingFamily('deepseek-v4-pro'), 'pro')
+eq('pro dotted family', pricingFamily('deepseek-v4.1-pro'), 'pro')
+eq('foreign pro does not borrow DeepSeek Pro rates', pricingFamily('claude-opus-pro'), 'flash')
+eq('unknown falls back to flash', pricingFamily('some-model'), 'flash')
+eq('no model falls back to flash', pricingFamily(null), 'flash')
+
+const priced = priceUsage('deepseek-v4.1-flash', { input: 100, read: 1000, write: 20, output: 50 }, bj('2026-12-17T10:00:00'))
+eq('peak input bucket', priced.inputNano, 100 * 2 * 1000)
+eq('peak cache bucket', priced.cacheReadNano, 1000 * 0.04 * 1000)
+eq('peak write bucket', priced.cacheWriteNano, 20 * 2 * 1000)
+eq('peak output bucket', priced.outputNano, 50 * 8 * 1000)
+eq('buckets sum to total', priced.inputNano + priced.cacheReadNano + priced.cacheWriteNano + priced.outputNano, priced.costNano)
+eq('peak flag', priced.peak, true)
+eq('saved vs miss', priced.savedNano, Math.round(1000 * (2 - 0.04) * 1000))
+eq('costNanoFor wrapper', costNanoFor('deepseek-v4.1-flash', { input: 100, read: 1000, write: 20, output: 50 }, bj('2026-12-17T10:00:00')), priced.costNano)
+eq('pro offpeak output', costNanoFor('deepseek-v4-pro', { input: 0, read: 0, write: 0, output: 1000000 }, bj('2026-12-17T20:00:00')), 13500000000)
+
+// ------------------------------------------------------------------ fold semantics
+const header = { id: 'session-test', createdAt: bj('2026-12-15T09:00:00'), cwd: 'C:\\work\\demo', origin: 'subagent', delegationDepth: 1, parentSession: 'parent', agentPreset: 'standard' }
+const ledger = createLedger(header)
+eq('header id', ledger.meta.id, 'session-test')
+eq('header cwd', ledger.meta.cwd, 'C:\\work\\demo')
+eq('header depth', ledger.meta.depth, 1)
+eq('header origin', ledger.meta.origin, 'subagent')
+
+applyEvent(ledger, { type: 'request/header', seq: 1, time: bj('2026-12-17T10:00:00'), data: { header: { config: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } } } })
+eq('request header sets model', ledger.model, 'deepseek-v4.1-flash')
+applyEvent(ledger, { type: 'session/title', seq: 2, time: bj('2026-12-17T10:00:01'), data: { title: '  First title  ', source: { kind: 'fallback' } } })
+eq('title is trimmed', ledger.meta.title, 'First title')
+applyEvent(ledger, { type: 'session/title', seq: 3, time: bj('2026-12-17T10:00:02'), data: { title: 'Renamed title', source: { kind: 'user' } } })
+eq('latest title wins', ledger.meta.title, 'Renamed title')
+
+const baseInput = { inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000, cacheWriteTokens: 0 }
+applyEvent(ledger, { type: 'assistant/message', seq: 4, time: bj('2026-12-17T10:00:00'), data: { turn: 1, step: 1, message: { source: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } }, usage: baseInput } })
+eq('first sample stored', ledger.samples.length, 1)
+eq('first sample tokens', ledger.samples[0].tokens.totalTokens, 1150)
+eq('first sample cost', ledger.samples[0].costNano, costNanoFor('deepseek-v4.1-flash', { input: 100, read: 1000, write: 0, output: 50 }, bj('2026-12-17T10:00:00')))
+eq('first sample is peak', ledger.samples[0].peak, true)
+eq('first sample model', ledger.samples[0].model, 'deepseek-v4.1-flash')
+
+// A replacement for the same (turn, step) changes the single stored sample rather than adding one.
+const nextInput = { inputTokens: 120, outputTokens: 60, cacheReadTokens: 1200, cacheWriteTokens: 0 }
+applyEvent(ledger, { type: 'assistant/message', seq: 5, time: bj('2026-12-17T10:01:00'), data: { turn: 1, step: 1, message: { source: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } }, usage: nextInput } })
+eq('replacement keeps one sample', ledger.samples.length, 1)
+eq('replacement total', ledger.samples[0].tokens.totalTokens, 1380)
+eq('replacement cost', ledger.samples[0].costNano, costNanoFor('deepseek-v4.1-flash', { input: 120, read: 1200, write: 0, output: 60 }, bj('2026-12-17T10:01:00')))
+
+// Retry closes the replacement slot; the attempt after it adds a fresh sample.
+applyEvent(ledger, { type: 'llm/retry-started', seq: 6, time: bj('2026-12-17T20:00:00'), data: { turn: 1, step: 1 } })
+applyEvent(ledger, { type: 'assistant/attempt', seq: 7, time: bj('2026-12-17T20:00:00'), data: { turn: 1, step: 1, stream: [{ type: 'chunk', time: 1, chunk: { type: 'usage', usage: { inputTokens: 30, outputTokens: 5, cacheReadTokens: 100 } } }] } })
+eq('retry attempt adds sample', ledger.samples.length, 2)
+eq('retry attempt is off-peak', ledger.samples[1].peak, false)
+eq('retry attempt tokens', ledger.samples[1].tokens.totalTokens, 135)
+eq('retry attempt cost', ledger.samples[1].costNano, costNanoFor('deepseek-v4.1-flash', { input: 30, read: 100, write: 0, output: 5 }, bj('2026-12-17T20:00:00')))
+
+// New step on a Pro route: source model wins and pricing family follows it.
+applyEvent(ledger, { type: 'assistant/message', seq: 8, time: bj('2026-12-17T15:00:00'), data: { turn: 1, step: 2, message: { source: { provider: 'opencode-go', model: 'deepseek-v4-pro' } }, usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 100, reasoningTokens: 4 } } })
+eq('pro route adds sample', ledger.samples.length, 3)
+eq('pro route model recorded', ledger.samples[2].model, 'deepseek-v4-pro')
+eq('pro route peak cost', ledger.samples[2].costNano, costNanoFor('deepseek-v4-pro', { input: 10, read: 100, write: 0, output: 10 }, bj('2026-12-17T15:00:00')))
+eq('reasoning tracked inside output', ledger.samples[2].tokens.reasoningTokens, 4)
+eq('reasoning not added to total', ledger.samples[2].tokens.totalTokens, 120)
+eq('model updated from message source', ledger.model, 'deepseek-v4-pro')
+
+// Malformed or incomplete samples never pollute the ledger.
+const beforeMalformed = ledger.samples.length
+applyEvent(ledger, { type: 'assistant/message', seq: 9, time: bj('2026-12-17T15:10:00'), data: { turn: 2, step: 1, message: { source: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } }, usage: { inputTokens: -1, outputTokens: 5 } } })
+applyEvent(ledger, { type: 'assistant/message', seq: 10, time: bj('2026-12-17T15:10:00'), data: { turn: 2, step: 1, message: { source: {} }, usage: { inputTokens: 'x', outputTokens: 5 } } })
+applyEvent(ledger, { type: 'assistant/message', seq: 11, time: bj('2026-12-17T15:10:00'), data: { turn: '2', step: 1, usage: { inputTokens: 1, outputTokens: 1 } } })
+applyEvent(ledger, { type: 'tool/call', seq: 12, time: bj('2026-12-17T15:10:00'), data: {} })
+eq('malformed events ignored', ledger.samples.length, beforeMalformed)
+eq('maxSeq still advances on ignored events', ledger.maxSeq, 12)
+
+// Message without data.usage falls back to the last stream usage record.
+applyEvent(ledger, { type: 'assistant/message', seq: 13, time: bj('2026-12-18T10:00:00'), data: { turn: 3, step: 1, stream: [{ type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 5, outputTokens: 5 } } }, { type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 50, outputTokens: 6, cacheReadTokens: 5 } } }], message: { source: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } } } })
+eq('stream fallback uses last usage', ledger.samples.length, 4)
+eq('stream fallback tokens', ledger.samples[3].tokens.totalTokens, 61)
+
+// An equal-bucket restatement keeps the first settled sample (same timestamp, route and cost).
+{
+  const eqLedger = createLedger({ id: 'session-equal' })
+  const firstTime = bj('2026-12-17T10:00:00')
+  applyEvent(eqLedger, { type: 'assistant/message', seq: 0, time: firstTime, data: { turn: 1, step: 1, message: { source: { provider: 'p', model: 'deepseek-v4.1-flash' } }, usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000 } } })
+  const firstRecord = { ...eqLedger.samples[0], tokens: { ...eqLedger.samples[0].tokens }, costByBucket: { ...eqLedger.samples[0].costByBucket } }
+  // Later restatement has the same buckets but lands off-peak; the shipped projection leaves totals
+  // unchanged and this ledger likewise does not reprice the same settlement.
+  applyEvent(eqLedger, { type: 'assistant/message', seq: 1, time: bj('2026-12-17T20:00:00'), data: { turn: 1, step: 1, message: { source: { provider: 'p', model: 'deepseek-v4.1-flash' } }, usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000 } } })
+  eq('equal-bucket restatement keeps one sample', eqLedger.samples.length, 1)
+  eq('equal-bucket restatement keeps original timestamp', eqLedger.samples[0].time, firstTime)
+  eq('equal-bucket restatement keeps original peak pricing', eqLedger.samples[0].costNano, firstRecord.costNano)
+  eq('equal-bucket restatement keeps original peak flag', eqLedger.samples[0].peak, true)
+  eq('equal-bucket restatement keeps original buckets', eqLedger.samples[0].tokens.totalTokens, firstRecord.tokens.totalTokens)
+  applyEvent(eqLedger, { type: 'assistant/message', seq: 2, time: bj('2026-12-17T20:01:00'), data: { turn: 1, step: 1, message: { source: { provider: 'p', model: 'deepseek-v4.1-flash' } }, usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000, reasoningTokens: 7 } } })
+  eq('restatement with only reasoningTokens corrected still keeps billing record', eqLedger.samples[0].costNano, firstRecord.costNano)
+  eq('restatement refreshes display-only reasoning subset', eqLedger.samples[0].tokens.reasoningTokens, 7)
+  eq('restatement keeps reasoning inside output total', eqLedger.samples[0].tokens.totalTokens, firstRecord.tokens.totalTokens)
+  eq('reasoning-only restatement does not append a sample', eqLedger.samples.length, 1)
+}
+
+// Missing, non-numeric, or Date-invalid timestamps cannot be placed on a day/price window.
+{
+  const badTime = createLedger({ id: 'session-bad-time' })
+  applyEvent(badTime, { type: 'assistant/message', seq: 0, time: undefined, data: { turn: 1, step: 1, usage: { inputTokens: 100, outputTokens: 100 } } })
+  applyEvent(badTime, { type: 'assistant/message', seq: 1, time: '2026-12-17T10:00:00Z', data: { turn: 1, step: 2, usage: { inputTokens: 100, outputTokens: 100 } } })
+  applyEvent(badTime, { type: 'assistant/message', seq: 2, time: 1e20, data: { turn: 1, step: 3, usage: { inputTokens: 100, outputTokens: 100 } } })
+  applyEvent(badTime, { type: 'assistant/message', seq: 3, time: NaN, data: { turn: 1, step: 4, usage: { inputTokens: 100, outputTokens: 100 } } })
+  eq('invalid timestamps contribute no samples', badTime.samples.length, 0)
+  eq('maxSeq advances for skipped invalid-time samples', badTime.maxSeq, 3)
+  applyEvent(badTime, { type: 'assistant/message', seq: 4, time: bj('2026-12-17T10:00:00'), data: { turn: 1, step: 1, usage: { inputTokens: 100, outputTokens: 50 } } })
+  eq('a valid sample after invalid ones still applies', badTime.samples.length, 1)
+}
+
+// ------------------------------------------------------------------ snapshot aggregates on synthetic ledgers
+const now = bj('2026-12-17T23:00:00')
+const ledgers = new Map()
+function addSession(id, meta, samples) {
+  const l = createLedger({ id, createdAt: bj('2026-12-01T00:00:00'), ...meta })
+  samples.forEach((s, index) => {
+    applyEvent(l, {
+      type: 'assistant/message', seq: index + 1, time: s.time,
+      data: {
+        turn: s.turn, step: s.step,
+        message: { source: { provider: s.provider || 'prov', model: s.model || 'deepseek-v4.1-flash' } },
+        usage: s.usage,
+      },
+    })
+  })
+  ledgers.set(id, l)
+}
+addSession('s-main', { cwd: 'C:\\work\\alpha', origin: 'user', title: 'Alpha main' }, [
+  { time: bj('2026-12-17T10:00:00'), turn: 1, step: 1, usage: { inputTokens: 1000000, outputTokens: 1000000 } },
+  { time: bj('2026-12-16T20:00:00'), turn: 1, step: 2, usage: { inputTokens: 1000000, outputTokens: 1000000 } },
+  { time: bj('2026-12-08T10:00:00'), turn: 2, step: 1, usage: { inputTokens: 1000000, outputTokens: 1000000 } },
+  { time: bj('2026-11-01T10:00:00'), turn: 3, step: 1, usage: { inputTokens: 1000000, outputTokens: 1000000 } },
+])
+addSession('s-sub', { cwd: 'C:\\work\\alpha', origin: 'subagent', delegationDepth: 1, title: 'Alpha sub' }, [
+  { time: bj('2026-12-17T10:30:00'), turn: 1, step: 1, provider: 'other', model: 'deepseek-v4-pro', usage: { inputTokens: 500000, outputTokens: 1000000 } },
+])
+addSession('s-other', { cwd: 'C:\\work\\beta', origin: 'user', title: 'Beta' }, [
+  { time: bj('2026-12-16T20:30:00'), turn: 1, step: 1, usage: { inputTokens: 1000000, outputTokens: 0, cacheReadTokens: 1000000 } },
+])
+
+const all = buildSnapshot(ledgers, { now, range: 'all' })
+eq('scanned sessions', all.scannedSessions, 3)
+eq('all ranged sessions', all.stats.sessions, 3)
+eq('all requests', all.stats.requests, 6)
+eq('all turns (distinct per session)', all.stats.turns, 5)
+eq('all active days', all.stats.activeDays, 4)
+eq('all tokens', all.stats.tokens.totalTokens, 11_500_000)
+eq('all cost sum equals sessions sum', all.stats.costNano, all.sessions.reduce((sum, s) => sum + s.costNano, 0))
+eq('all tokens sum equals sessions sum', all.stats.tokens.totalTokens, all.sessions.reduce((sum, s) => sum + s.tokens.totalTokens, 0))
+eq('all bucket cost sum equals total', Object.values(all.stats.costByBucket).reduce((a, b) => a + b, 0), all.stats.costNano)
+eq('peak + offpeak cost equals total', all.stats.peakCostNano + all.stats.offPeakCostNano, all.stats.costNano)
+eq('peak + offpeak requests equals total', all.stats.peakRequests + all.stats.offPeakRequests, all.stats.requests)
+eq('all dates range', all.range.startDate + '..' + all.range.endDate, '2026-11-01..2026-12-17')
+eq('days are continuous including empty days', all.days.length, 47)
+eq('empty day included', all.days.find((d) => d.date === '2026-12-10').requests, 0)
+eq('days tokens sum equals total', all.days.reduce((s, d) => s + d.tokens, 0), all.stats.tokens.totalTokens)
+eq('days cost sum equals total', all.days.reduce((s, d) => s + d.costNano, 0), all.stats.costNano)
+eq('heat weekday/hour: Thu 10:00 Beijing', all.heatmap.requests[3 * 24 + 10], 2)
+eq('heat tokens sum equals total', all.heatmap.tokens.reduce((a, b) => a + b, 0), all.stats.tokens.totalTokens)
+eq('heat cost sum equals total', all.heatmap.costNano.reduce((a, b) => a + b, 0), all.stats.costNano)
+eq('models count', all.models.length, 2)
+eq('models sum equals stats', all.models.reduce((s, m) => s + m.costNano, 0), all.stats.costNano)
+eq('model provider kept separate', all.models.map((m) => m.provider + '/' + m.model).sort().join(','), 'other/deepseek-v4-pro,prov/deepseek-v4.1-flash')
+eq('pro model family classified', all.models.find((m) => m.provider === 'other').family, 'pro')
+eq('workspaces grouped by cwd', all.workspaces.length, 2)
+eq('alpha workspace sessions', all.workspaces.find((w) => w.name === 'alpha').sessions, 2)
+eq('workspaces sum equals total', all.workspaces.reduce((s, w) => s + w.costNano, 0), all.stats.costNano)
+eq('origins count', all.origins.length, 2)
+eq('subagent origins counted', all.origins.find((o) => o.origin === 'subagent').sessions, 1)
+eq('origins sum equals total', all.origins.reduce((s, o) => s + o.costNano, 0), all.stats.costNano)
+eq('session default sort highest cost first', all.sessions[0].costNano >= all.sessions[1].costNano, true)
+check('sessions carry metadata', all.sessions.every((s) => typeof s.id === 'string' && typeof s.title === 'string' && typeof s.modelKey === 'string' && typeof s.createdAt === 'number'))
+
+// Verify peak/offpeak classification in aggregate: main peak = 2M in+1M out? compute via priceUsage.
+const peakExpected = costNanoFor('deepseek-v4.1-flash', { input: 1_000_000, read: 0, write: 0, output: 1_000_000 }, bj('2026-12-17T10:00:00'))
+const offpeakExpected = costNanoFor('deepseek-v4.1-flash', { input: 1_000_000, read: 0, write: 0, output: 1_000_000 }, bj('2026-12-16T20:00:00'))
+eq('synthetic peak cost', all.stats.peakCostNano, peakExpected * 2 + costNanoFor('deepseek-v4-pro', { input: 500000, read: 0, write: 0, output: 1_000_000 }, bj('2026-12-17T10:30:00')))
+eq('synthetic offpeak cost', all.stats.offPeakCostNano, offpeakExpected * 2 + costNanoFor('deepseek-v4.1-flash', { input: 1_000_000, read: 1_000_000, write: 0, output: 0 }, bj('2026-12-16T20:30:00')))
+
+const week = buildSnapshot(ledgers, { now, range: '7d' })
+eq('7d window start', week.range.startDate + '..' + week.range.endDate, '2026-12-11..2026-12-17')
+eq('7d includes only last week', week.stats.requests, 4)
+eq('7d sessions active in week', week.stats.sessions, 3)
+eq('7d days length', week.days.length, 7)
+eq('7d first day empty', week.days[0].requests, 0)
+eq('7d excludes older sample', week.stats.tokens.totalTokens, 7_500_000)
+eq('7d model sum equals stats', week.models.reduce((s, m) => s + m.costNano, 0), week.stats.costNano)
+eq('7d origins sum equals stats', week.origins.reduce((s, o) => s + o.costNano, 0), week.stats.costNano)
+eq('7d heat sum equals stats', week.heatmap.requests.reduce((a, b) => a + b, 0), week.stats.requests)
+
+const month = buildSnapshot(ledgers, { now, range: '30d' })
+eq('30d window start', month.range.startDate + '..' + month.range.endDate, '2026-11-18..2026-12-17')
+eq('30d includes Nov 1? no', month.stats.requests, 5)
+eq('30d days length', month.days.length, 30)
+eq('30d excludes Nov 1 sample', month.stats.tokens.totalTokens, 9_500_000)
+eq('30d sessions', month.stats.sessions, 3)
+eq('startsAt helper', rangeWindow('7d', now).startAt, bj('2026-12-11T00:00:00'))
+
+const emptySnap = buildSnapshot(new Map(), { now, range: '30d', incomplete: true, failedSessions: 2 })
+eq('empty request count', emptySnap.stats.requests, 0)
+eq('empty sessions', emptySnap.stats.sessions, 0)
+eq('empty days is empty', emptySnap.days.length, 0)
+eq('incomplete propagates', emptySnap.incomplete, true)
+eq('failedSessions propagates', emptySnap.failedSessions, 2)
+
+// Range filtering is a closed window: future-dated samples do not leak into 7d/30d totals
+// while disappearing from days/heatmap; totals, days and heatmap stay in agreement.
+{
+  const timed = createLedger({ id: 'session-time-window', cwd: 'C:\\time', origin: 'user' })
+  applyEvent(timed, { type: 'assistant/message', seq: 0, time: bj('2026-12-16T10:00:00'), data: { turn: 1, step: 1, usage: { inputTokens: 1000, outputTokens: 500 } } })
+  applyEvent(timed, { type: 'assistant/message', seq: 1, time: bj('2026-12-17T10:00:00'), data: { turn: 2, step: 1, usage: { inputTokens: 2000, outputTokens: 700 } } })
+  applyEvent(timed, { type: 'assistant/message', seq: 2, time: bj('2026-12-20T10:00:00'), data: { turn: 3, step: 1, usage: { inputTokens: 9000, outputTokens: 9000 } } })
+  for (const range of ['all', '30d', '7d']) {
+    const s = buildSnapshot(new Map([['session-time-window', timed]]), { now: bj('2026-12-17T23:00:00'), range })
+    eq(`time window ${range} excludes future sample tokens`, s.stats.tokens.totalTokens, 4200)
+    eq(`time window ${range} requests`, s.stats.requests, 2)
+    eq(`time window ${range} days sum tokens`, s.days.reduce((a, d) => a + d.tokens, 0), s.stats.tokens.totalTokens)
+    eq(`time window ${range} days sum cost`, s.days.reduce((a, d) => a + d.costNano, 0), s.stats.costNano)
+    eq(`time window ${range} heat sum tokens`, s.heatmap.tokens.reduce((a, b) => a + b, 0), s.stats.tokens.totalTokens)
+  }
+}
+
+// Mixed-model sessions: membership for model-filter drilldown follows the samples that contributed,
+// and a trailing model selection without a new call does not relabel the session.
+{
+  const mixed = createLedger({ id: 'session-mixed', cwd: 'C:\\mixed', origin: 'user' })
+  applyEvent(mixed, { type: 'assistant/message', seq: 0, time: bj('2026-12-17T10:00:00'), data: { turn: 1, step: 1, message: { source: { provider: 'prov-a', model: 'deepseek-v4.1-flash' } }, usage: { inputTokens: 1000, outputTokens: 1000, cacheReadTokens: 500 } } })
+  applyEvent(mixed, { type: 'assistant/message', seq: 1, time: bj('2026-12-17T11:00:00'), data: { turn: 1, step: 2, message: { source: { provider: 'prov-b', model: 'deepseek-v4-pro' } }, usage: { inputTokens: 100, outputTokens: 1000 } } })
+  applyEvent(mixed, { type: 'model/selection', seq: 2, time: bj('2026-12-17T11:30:00'), data: { provider: 'prov-c', model: 'selection-only-model' } })
+  const s = buildSnapshot(new Map([['session-mixed', mixed]]), { now: bj('2026-12-17T23:00:00'), range: 'all' })
+  const row = s.sessions[0]
+  eq('mixed-model session listed once', s.sessions.length, 1)
+  eq('mixed-model keys include both contributed routes', row.modelKeys.length, 2)
+  check('flash key in session modelKeys', row.modelKeys.includes('prov-a::deepseek-v4.1-flash'))
+  check('pro key in session modelKeys', row.modelKeys.includes('prov-b::deepseek-v4-pro'))
+  eq('trailing selection-only model is not part of the session usage models', row.models.some((m) => m.model === 'selection-only-model'), false)
+  eq('session primary model is the highest-cost contributed model (pro here)', row.model, 'deepseek-v4-pro')
+  eq('session provider follows primary contributed model', row.provider, 'prov-b')
+  eq('mixedModels flag is true', row.mixedModels, true)
+  eq('both model rows include this mixed session', s.models.length, 2)
+  check('both model rows count the mixed session', s.models.every((m) => m.sessions === 1))
+  eq('sum of per-session model costs equals session cost', row.models.reduce((a, m) => a + m.costNano, 0), row.costNano)
+  eq('sum of per-session model tokens equals session tokens', row.models.reduce((a, m) => a + m.totalTokens, 0), row.tokens.totalTokens)
+}
+
+// An inherited prefix is excluded by the Host before folding; the pure ledger just folds supplied events.
+const inherited = createLedger({ id: 'child', origin: 'subagent' })
+applyHeader(inherited, { cwd: 'C:\\x' })
+applyEvent(inherited, { type: 'assistant/message', seq: 10, time: bj('2026-12-17T10:00:00'), data: { turn: 1, step: 1, usage: { inputTokens: 1, outputTokens: 1 } } })
+eq('owned event applies normally', inherited.samples.length, 1)
+
+// ------------------------------------------------------------------ real corpus invariants
+const root = path.join(process.env.DSH_HOME, 'sessions')
+const files = []
+function walk(dir) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const f = path.join(dir, e.name)
+    if (e.isDirectory()) walk(f)
+    else if (/^session\.v\d+\.jsonl(\.zstd)?$/.test(e.name)) files.push(f)
+  }
+}
+walk(root)
+const realLedgers = new Map()
+for (const file of files) {
+  const raw = fs.readFileSync(file)
+  const text = file.endsWith('.zstd') ? zlib.zstdDecompressSync(raw).toString('utf8') : raw.toString('utf8')
+  const events = []
+  for (const line of text.split('\n')) if (line) { try { events.push(JSON.parse(line)) } catch {} }
+  const header = events.find((e) => e.type === 'session')
+  const id = header?.id || path.basename(path.dirname(file))
+  const l = createLedger(header)
+  for (const ev of events) if (ev.type !== 'session') applyEvent(l, ev)
+  realLedgers.set(id, l)
+}
+const realNow = Date.now()
+const realAll = buildSnapshot(realLedgers, { now: realNow, range: 'all' })
+check('real corpus has usage', realAll.stats.requests > 1000)
+eq('real all cost = bucket sum', Object.values(realAll.stats.costByBucket).reduce((a, b) => a + b, 0), realAll.stats.costNano)
+eq('real all peak+offpeak = total', realAll.stats.peakCostNano + realAll.stats.offPeakCostNano, realAll.stats.costNano)
+eq('real all sessions sum = stats tokens', realAll.sessions.reduce((s, x) => s + x.tokens.totalTokens, 0), realAll.stats.tokens.totalTokens)
+eq('real all sessions sum = stats cost', realAll.sessions.reduce((s, x) => s + x.costNano, 0), realAll.stats.costNano)
+eq('real model sum tokens', realAll.models.reduce((s, x) => s + x.tokens.totalTokens, 0), realAll.stats.tokens.totalTokens)
+eq('real model sum cost', realAll.models.reduce((s, x) => s + x.costNano, 0), realAll.stats.costNano)
+eq('real workspace sum cost', realAll.workspaces.reduce((s, x) => s + x.costNano, 0), realAll.stats.costNano)
+eq('real origin sum cost', realAll.origins.reduce((s, x) => s + x.costNano, 0), realAll.stats.costNano)
+eq('real day sum tokens', realAll.days.reduce((s, x) => s + x.tokens, 0), realAll.stats.tokens.totalTokens)
+eq('real day sum requests', realAll.days.reduce((s, x) => s + x.requests, 0), realAll.stats.requests)
+eq('real heat sum tokens', realAll.heatmap.tokens.reduce((a, b) => a + b, 0), realAll.stats.tokens.totalTokens)
+eq('real heat sum cost', realAll.heatmap.costNano.reduce((a, b) => a + b, 0), realAll.stats.costNano)
+eq('real all turns <= requests', realAll.stats.turns <= realAll.stats.requests, true)
+eq('real all recorded sessions', realAll.stats.sessions, realAll.sessions.length)
+eq('real all days length matches calendar span', realAll.days.length, Math.round((Date.parse(realAll.range.endDate + 'T00:00:00Z') - Date.parse(realAll.range.startDate + 'T00:00:00Z')) / 86400000) + 1)
+eq('real scanned sessions', realAll.scannedSessions, files.length)
+check('real active days <= days length', realAll.stats.activeDays <= realAll.days.length)
+check('real dates are ascending', realAll.days.every((d, i) => i === 0 || realAll.days[i - 1].date < d.date))
+const realWeek = buildSnapshot(realLedgers, { now: realNow, range: '7d' })
+const realMonth = buildSnapshot(realLedgers, { now: realNow, range: '30d' })
+eq('real 7d days length', realWeek.days.length, 7)
+eq('real 30d days length', realMonth.days.length, 30)
+check('real 7d cost <= 30d cost <= all cost', realWeek.stats.costNano <= realMonth.stats.costNano && realMonth.stats.costNano <= realAll.stats.costNano)
+check('real 7d requests <= 30d requests <= all', realWeek.stats.requests <= realMonth.stats.requests && realMonth.stats.requests <= realAll.stats.requests)
+eq('real 7d sums', realWeek.sessions.reduce((s, x) => s + x.costNano, 0), realWeek.stats.costNano)
+eq('real 30d sums', realMonth.sessions.reduce((s, x) => s + x.costNano, 0), realMonth.stats.costNano)
+
+console.log(`synthetic + real ledger checks: ${checks - failures}/${checks} passed`)
+console.log(`real corpus: ${realAll.scannedSessions} logs, ${realAll.stats.sessions} with usage, ${realAll.stats.requests} calls, ${realAll.stats.tokens.totalTokens} tokens, CNY ${(realAll.stats.costNano / 1e9).toFixed(2)}, saved CNY ${(realAll.stats.savedNano / 1e9).toFixed(2)}`)
+console.log(`range cost CNY: 7d ${(realWeek.stats.costNano / 1e9).toFixed(2)}, 30d ${(realMonth.stats.costNano / 1e9).toFixed(2)}, all ${(realAll.stats.costNano / 1e9).toFixed(2)}`)
+if (failures > 0) { console.log('FAILURES', failures); process.exit(1) }
+console.log('LEDGER TESTS PASSED')

@@ -1,0 +1,96 @@
+# dsh-plugins
+
+Lachesism233 的 DeepSeek Harness（DSH）插件合集。每个子目录都是一个可独立安装的 bundle。
+
+| 插件 | 包名 | 版本 | 说明 |
+| --- | --- | --- | --- |
+| [`dsh-usage-cost`](./dsh-usage-cost/README.md) | `@local/dsh-usage-cost` | 0.3.0 | 本地用量与费用账本：可自定义侧边栏角标（费用 / Token、全部 / 近 30 天 / 近 7 天 / 自定义起止日期、始终显示范围）以及详细的用量看板。输入框下方保持 DSH 原样。 |
+
+## 插件简介：dsh-usage-cost
+
+- **侧边栏入口与可自定义角标**：`用量与费用` 入口打开看板；行尾角标默认显示 `全部 · ¥…`，看板右上角 **自定义角标** 可切换 `费用 / Token`、`全部 / 近 30 天 / 近 7 天 / 自定义日期`，范围标签始终随数值显示；设置保存在浏览器 `localStorage`。
+- **详细看板**：总览 KPI、花费趋势（费用 / Token）、费用与 Token 构成、模型 / 工作区 / 会话来源拆解、星期 × 小时热力图，以及可搜索、排序、筛选、展开的会话明细。
+- **数据与隐私**：只读本机 `$DSH_HOME/sessions` 会话日志；Host 只注册经 DSH 会话认证的只读本地快照端点；不访问外部网络、不需要 API key。
+- **费用口径**：按 [DeepSeek 公开牌价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) 与事件发生时的北京时间峰谷时段逐次估算，**是估算不是实际账单**；其他或未识别的模型按 Flash 牌价估算。详细口径与限制见 [插件说明](./dsh-usage-cost/README.md)。
+- **不接管输入框**：插件不占用 `conversation.composer.dock`，输入框下方仍是 DSH 内置用量显示。
+
+## 安装插件
+
+插件以 **bundle** 形式安装进当前 profile，通过 `plugin_manager` 的 `install_bundle` 或 DSH 的 **插件 → 添加插件**。
+
+### 方式一：从本仓库的 Git 地址安装
+
+需要带上 **commit** 和 `path:`。把 `<commit>` 换成 `git rev-parse HEAD` 的完整哈希（也可以在本仓库 Commits 页面复制；初始版本的哈希见仓库首次提交）：
+
+```text
+plugin_manager(
+  action: "install_bundle",
+  target: "git+https://github.com/lachesism233/dsh-plugins.git#<commit>&path:/dsh-usage-cost"
+)
+```
+
+### 方式二：先 clone，再按目录安装
+
+```bash
+git clone https://github.com/lachesism233/dsh-plugins.git
+```
+
+```text
+plugin_manager(
+  action: "install_bundle",
+  target: "<克隆目录的绝对路径>/dsh-usage-cost"
+)
+```
+
+也可以在 DSH 的 **插件 → 添加插件** 中选择克隆目录里的 `dsh-usage-cost` 文件夹。目录安装是 link 安装：该目录不要删除或移动，否则插件失效。
+
+安装后刷新 DSH 页面，侧边栏会出现「用量与费用」。首次使用若未显示，请在 **插件** 页面确认 `@local/dsh-usage-cost` 已启用。
+
+### 卸载或停用
+
+在 **插件** 页面停用 / 移除 `@local/dsh-usage-cost`；或：
+
+```text
+plugin_manager(action: "remove_bundle", target: "@local/dsh-usage-cost")
+```
+
+停用或移除后，侧边栏入口、角标和看板消失；输入框下方仍保持 DSH 内置用量显示。
+
+## 要求
+
+- DSH Web（桌面版或 `dsh web`）。当前版本在 DSH `0.3.0-rc.3` 上开发与验证，`engines.dsh` 为 `^0.3.0-rc.3`；跨 DSH 大版本可能不兼容，升级 DSH 后请回归一次。
+- 无第三方运行时依赖、无构建步骤：`index.js`、`ledger.js` 与预构建的 `client.js` 就是运行产物。
+- 只读取当前 Host 可见的本机会话日志；运行插件本身不需要网络或凭据。
+
+## 目录约定
+
+```text
+dsh-plugins/
+├── README.md
+├── LICENSE
+├── .gitignore
+└── dsh-usage-cost/               # 一个可独立安装的 bundle
+    ├── package.json              # dsh.bundle.patch + dsh.client
+    ├── cordis.patch.yml          # 插入 profile 的 Loader 行
+    ├── index.js                  # Host half（ESM）
+    ├── ledger.js                 # 纯函数账本 / 定价 / 聚合
+    ├── client.js                 # Client half（window.__ModuleLoader__ 工厂）
+    ├── locale/*.json             # Plugin Manager 展示文案（8 种语言）
+    ├── icon.svg                  # 插件图标
+    ├── README.md                 # 插件说明、口径、限制
+    └── tests/                    # 本地测试（不进入 bundle 运行时）
+```
+
+## 开发与测试
+
+```powershell
+cd dsh-usage-cost\tests
+npm install
+npm test
+```
+
+测试包含纯函数与合成事件用例，以及读取本机真实 `$DSH_HOME/sessions` 的本地集成用例（`ledger-test.mjs`、`client-test.mjs`）；需要本机有 DSH 会话数据。测试不会把会话内容写入仓库。测试依赖 React、ReactDOM、jsdom 只安装在 `dsh-usage-cost/tests/`，不会进入插件运行时。
+
+## 许可
+
+[MIT](./LICENSE) © 2026 Lachesism233。可自由使用、修改、再分发，保留版权与许可声明即可。

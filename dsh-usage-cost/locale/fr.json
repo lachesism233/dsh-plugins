@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Usage et coût",
+    "description": "Ajoute une entrée « Usage et coût » dans la barre latérale et un badge personnalisable : affichez le coût estimé ou les tokens pour toute la période, les 30 ou 7 derniers jours, ou des dates de début et de fin personnalisées, toujours avec le libellé de la période. L’entrée ouvre un tableau de bord local détaillé : aperçu, tendance et répartition coût/tokens, classements par modèle, espace de travail et origine, carte de chaleur jour×heure et registre des sessions avec recherche, tri, filtres et détails extensibles. Ne lit que les journaux locaux des sessions ; aucune télémétrie ni requête externe. Les coûts sont estimés à partir des tarifs publics de DeepSeek et des heures pleines/creuses, pas d’une facture réelle. L’affichage d’utilisation intégré de DSH sous le compositeur reste inchangé."
+  }
+}

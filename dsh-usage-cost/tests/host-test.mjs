@@ -1,0 +1,329 @@
+// Host-level tests: initial scan, inherited-prefix exclusion, live buffering/dedup,
+// range queries, authenticated route shape, and manual refresh rescanning.
+import { apply, inject, SNAPSHOT_ROUTE } from '../index.js'
+import { costNanoFor } from '../ledger.js'
+
+let failures = 0
+let checks = 0
+function check(name, cond, detail = '') {
+  checks++
+  if (!cond) { failures++; console.log('FAIL', name, detail ? ':: ' + detail : '') }
+}
+function eq(name, actual, expected) {
+  check(name + ' [' + JSON.stringify(actual) + ']', Object.is(actual, expected), 'expected ' + JSON.stringify(expected))
+}
+const now = Date.now()
+const hours = (n) => now - n * 3600 * 1000
+const days = (n) => now - n * 24 * 3600 * 1000
+const msg = (seq, time, turn, step, provider, model, usage) => ({
+  type: 'assistant/message', seq, time,
+  data: { turn, step, message: { source: { provider, model } }, usage },
+})
+
+function makeContext(entries) {
+  const corpus = new Map(entries.map((e) => [e.header.id, e]))
+  const state = {
+    route: null, listener: null, effects: 0, reads: new Map(), failReads: new Set(),
+    listError: null, readGate: null,
+  }
+  const ctx = {
+    webServer: { register(route) { state.route = route; return () => { state.route = null } } },
+    on(name, fn) {
+      if (name !== 'session/event') throw new Error('unexpected event ' + name)
+      state.listener = fn
+      return () => { state.listener = null }
+    },
+    effect(fn) { state.effects++; return fn() },
+    sessionQuery: {
+      async listSessions() {
+        if (state.listError) throw state.listError
+        return [...corpus.values()].map((entry) => ({ header: entry.header, live: false, persisted: true }))
+      },
+      async readSession(id) {
+        state.reads.set(id, (state.reads.get(id) || 0) + 1)
+        if (state.readGate) await state.readGate(id)
+        if (state.failReads.has(id)) throw new Error('simulated read failure: ' + id)
+        const entry = corpus.get(id)
+        if (!entry) throw new Error('missing session: ' + id)
+        return { session: entry.header, events: entry.events, inheritedEventCount: entry.inheritedEventCount || 0 }
+      },
+    },
+  }
+  async function call(method, url = '/') {
+    let status = 0
+    let headers = {}
+    let body = ''
+    const res = {
+      writeHead(s, h) { status = s; headers = h || {} },
+      end(chunk) { if (chunk !== undefined) body += chunk },
+    }
+    await state.route.handler({ method, url }, res)
+    return { status, headers, body }
+  }
+  async function getJson(range = 'all', refresh = false) {
+    const r = await call('GET', SNAPSHOT_ROUTE + '?range=' + range + (refresh ? '&refresh=1' : ''))
+    return { ...r, json: r.body ? JSON.parse(r.body) : null }
+  }
+  return { ctx, state, corpus, call, getJson }
+}
+
+function day(offset) {
+  return dayKey(now - offset * 24 * 3600 * 1000)
+}
+function dayKey(ms) {
+  return new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10)
+}
+
+const flash = 'deepseek-v4.1-flash'
+const baseEntries = () => [
+  {
+    header: { id: 'session-a', createdAt: days(20), cwd: 'C:\\work\\alpha', origin: undefined, isSeeded: false, version: 4 },
+    events: [
+      { type: 'model/selection', seq: 0, time: hours(240), data: { provider: 'opencode-go', model: flash } },
+      { type: 'session/title', seq: 1, time: hours(240), data: { title: 'Alpha work', source: { kind: 'user' } } },
+      msg(2, days(10), 1, 1, 'opencode-go', flash, { inputTokens: 1000000, outputTokens: 500000 }),
+      msg(3, days(1), 2, 1, 'opencode-go', flash, { inputTokens: 500000, outputTokens: 100000, cacheReadTokens: 200000 }),
+    ],
+  },
+  {
+    header: { id: 'session-b', createdAt: days(2), cwd: 'C:\\work\\beta', origin: 'subagent', delegationDepth: 1, isSeeded: false, version: 4 },
+    events: [
+      { type: 'session/title', seq: 0, time: days(2), data: { title: 'Beta helper', source: { kind: 'fallback' } } },
+      msg(1, days(2), 1, 1, 'opencode-go', flash, { inputTokens: 100000, outputTokens: 50000 }),
+    ],
+  },
+  {
+    header: { id: 'session-child', createdAt: days(2), cwd: 'C:\\work\\beta', origin: 'subagent', delegationDepth: 1, parentSession: 'session-a', isSeeded: true, version: 4 },
+    inheritedEventCount: 2,
+    events: [
+      // Inherited prefix from the parent: must not be counted.
+      { type: 'session/title', seq: 0, time: days(3), data: { title: 'Inherited title', source: { kind: 'user' } } },
+      msg(1, days(3), 1, 1, 'opencode-go', flash, { inputTokens: 9000000, outputTokens: 9000000 }),
+      // Own events.
+      { type: 'session/title', seq: 2, time: days(2), data: { title: 'Owned child', source: { kind: 'user' } } },
+      msg(3, days(2), 1, 1, 'opencode-go', flash, { inputTokens: 200000, outputTokens: 100000 }),
+    ],
+  },
+]
+
+// ------------------------------------------------------------------ baseline scan
+{
+  const c = makeContext(baseEntries())
+  check('inject declares webServer + sessionQuery', Array.isArray(inject) && inject.includes('webServer') && inject.includes('sessionQuery'))
+  apply(c.ctx)
+  await Promise.resolve()
+  check('one route effect registered', c.state.effects === 1)
+  check('exact snapshot route registered', c.state.route && c.state.route.path === SNAPSHOT_ROUTE && c.state.route.kind === 'exact')
+  check('route keeps default authenticated policy', c.state.route && c.state.route.auth === undefined)
+  check('session/event listener registered', typeof c.state.listener === 'function')
+
+  const res = await c.getJson('all')
+  eq('GET status', res.status, 200)
+  check('content type json', String(res.headers['Content-Type']).includes('application/json'))
+  eq('cache-control no-store', res.headers['Cache-Control'], 'no-store')
+  eq('content-length matches body', Number(res.headers['Content-Length']), Buffer.byteLength(res.body))
+  const snap = res.json
+  check('snapshot ok', snap.ok === true)
+  eq('snapshot version', snap.snapshotVersion, 2)
+  eq('scanned all sessions', snap.scannedSessions, 3)
+  eq('counted sessions', snap.stats.sessions, 3)
+  eq('incomplete false', snap.incomplete, false)
+  eq('failed sessions 0', snap.failedSessions, 0)
+  eq('all token total excludes inherited prefix', snap.stats.tokens.totalTokens, 2_750_000)
+  eq('inherited 9M+9M excluded', snap.sessions.find((s) => s.id === 'session-child').tokens.totalTokens, 300000)
+  check('child flagged inheritedExcluded', snap.sessions.find((s) => s.id === 'session-child').inheritedExcluded === true)
+  check('parent not flagged', snap.sessions.find((s) => s.id === 'session-a').inheritedExcluded === false)
+  eq('child title comes from owned title event', snap.sessions.find((s) => s.id === 'session-child').title, 'Owned child')
+  eq('normal title retained', snap.sessions.find((s) => s.id === 'session-a').title, 'Alpha work')
+  eq('cwd metadata captured', snap.sessions.find((s) => s.id === 'session-a').cwd, 'C:\\work\\alpha')
+  eq('subagent origin captured', snap.sessions.find((s) => s.id === 'session-b').origin, 'subagent')
+  eq('origin aggregate includes user + subagent', snap.origins.map((o) => o.origin).sort().join(','), 'subagent,user')
+  eq('model aggregate', snap.models.length, 1)
+  eq('model name', snap.models[0].model, flash)
+  eq('provider captured via model/selection', snap.models[0].provider, 'opencode-go')
+  eq('workspace alpha + beta', snap.workspaces.map((w) => w.name).sort().join(','), 'alpha,beta')
+  eq('filter request budget: three sessions read once', [...c.state.reads.values()].reduce((a, b) => a + b, 0), 3)
+
+  // Each range's sums agree with its own slices.
+  const week = (await c.getJson('7d')).json
+  const month = (await c.getJson('30d')).json
+  eq('7d excludes 10-day-old sample', week.stats.tokens.totalTokens, snap.stats.tokens.totalTokens - 1500000)
+  eq('30d includes 10-day-old sample', month.stats.tokens.totalTokens, snap.stats.tokens.totalTokens)
+  eq('7d sessions still 3 (a has recent usage)', week.stats.sessions, 3)
+  eq('7d days length', week.days.length, 7)
+  eq('30d days length', month.days.length, 30)
+  eq('all range id', snap.range.id, 'all')
+  eq('7d range id', week.range.id, '7d')
+  check('7d cost < all cost', week.stats.costNano < snap.stats.costNano)
+  check('snapshot includes pricing rates', snap.pricing && snap.pricing.rates && snap.pricing.rates.flash)
+  check('snapshot day labels use Beijing date', snap.days.at(-1).date === dayKey(now) || snap.days.at(-1).date === day(0))
+
+  // HEAD and method/argument handling.
+  const head = await c.call('HEAD', SNAPSHOT_ROUTE)
+  eq('HEAD status', head.status, 200)
+  eq('HEAD empty body', head.body, '')
+  check('HEAD content-length present', Number(head.headers['Content-Length']) > 0)
+  const post = await c.call('POST', SNAPSHOT_ROUTE)
+  eq('POST rejected 405', post.status, 405)
+  eq('405 Allow header', post.headers.Allow, 'GET, HEAD')
+  const bad = await c.getJson('1y')
+  eq('invalid range 400', bad.status, 400)
+  eq('invalid range error code', bad.json.error, 'invalid-range')
+  eq('invalid range allowed list', bad.json.allowed.join(','), 'all,30d,7d')
+
+  // Live new session, not present in the initial corpus. A real listSessions()
+  // includes live sessions; mirror that in the fake corpus so a full rebuild sees it.
+  const liveHeader = { id: 'session-live', createdAt: now, cwd: 'C:\\live', origin: 'user', version: 4 }
+  const liveEvents = [
+    { type: 'session/title', seq: 0, time: hours(1), data: { title: 'Live session', source: { kind: 'user' } } },
+    msg(1, hours(1), 1, 1, 'opencode-go', flash, { inputTokens: 7000, outputTokens: 3000 }),
+  ]
+  c.corpus.set('session-live', { header: liveHeader, events: liveEvents })
+  c.state.listener({ id: 'session-live', header: liveHeader }, liveEvents[0])
+  c.state.listener({ id: 'session-live', header: liveHeader }, liveEvents[1])
+  const afterLive = (await c.getJson('all')).json
+  eq('live new session added', afterLive.scannedSessions, 4)
+  eq('live session present', afterLive.sessions.some((s) => s.id === 'session-live'), true)
+  eq('live session title', afterLive.sessions.find((s) => s.id === 'session-live').title, 'Live session')
+  eq('live session cwd', afterLive.sessions.find((s) => s.id === 'session-live').cwd, 'C:\\live')
+  eq('live tokens added', afterLive.stats.tokens.totalTokens, snap.stats.tokens.totalTokens + 10000)
+  // Re-delivery of the same seq is ignored.
+  c.state.listener({ id: 'session-live', header: liveHeader }, msg(1, hours(1), 1, 1, 'opencode-go', flash, { inputTokens: 7000, outputTokens: 3000 }))
+  const afterDup = (await c.getJson('all')).json
+  eq('duplicate live seq ignored', afterDup.stats.tokens.totalTokens, afterLive.stats.tokens.totalTokens)
+
+  // External changes picked up by an explicit refresh rescan.
+  const extra = {
+    header: { id: 'session-external', createdAt: now, cwd: 'C:\\external', origin: 'user', version: 4 },
+    events: [{ type: 'session/title', seq: 0, time: hours(2), data: { title: 'Other process', source: { kind: 'user' } } }, msg(1, hours(2), 1, 1, 'opencode-go', flash, { inputTokens: 2000, outputTokens: 1000 })],
+  }
+  c.corpus.set(extra.header.id, extra)
+  c.corpus.get('session-a').events.push(msg(4, hours(1), 3, 1, 'opencode-go', flash, { inputTokens: 1000, outputTokens: 500 }))
+  c.corpus.delete('session-b')
+  const refreshed = (await c.getJson('all', true)).json
+  check('refresh discovers external session', refreshed.sessions.some((s) => s.id === 'session-external'))
+  check('refresh removes non-live deleted session', !refreshed.sessions.some((s) => s.id === 'session-b'))
+  check('refresh keeps a current live session reported by listSessions', refreshed.sessions.some((s) => s.id === 'session-live'))
+  eq('refresh scanned count after delete/add', refreshed.scannedSessions, 4)
+  eq('refresh picks up appended external event', refreshed.sessions.find((s) => s.id === 'session-a').tokens.totalTokens, 1000000 + 500000 + 500000 + 100000 + 200000 + 1000 + 500)
+  eq('full rebuild reads the live session through live-preferred readSession', c.state.reads.get('session-live') || 0, 1)
+  check('refresh re-reads historical sessions', (c.state.reads.get('session-a') || 0) >= 2)
+
+  // A session that was live can close, be changed, or disappear; a later refresh must reconcile it
+  // instead of exempting it forever because live events had once been observed.
+  liveEvents.push(msg(2, hours(0.5), 2, 1, 'opencode-go', flash, { inputTokens: 1000, outputTokens: 500 }))
+  c.state.listener({ id: 'session-live', header: liveHeader }, liveEvents[2])
+  const liveClosed = (await c.getJson('all', true)).json
+  eq('closed live session is re-read from the corpus on refresh', liveClosed.sessions.find((s) => s.id === 'session-live').tokens.totalTokens, 10000 + 1500)
+  c.corpus.delete('session-live')
+  const liveDeleted = (await c.getJson('all', true)).json
+  check('session removed from corpus disappears even after live events', !liveDeleted.sessions.some((s) => s.id === 'session-live'))
+  eq('scanned count updates after removal', liveDeleted.scannedSessions, 3)
+}
+
+// ------------------------------------------------------------------ partial failure and failed list
+{
+  const entries = baseEntries()
+  const c = makeContext(entries)
+  c.state.failReads.add('session-b')
+  apply(c.ctx)
+  const snap = (await c.getJson('all')).json
+  eq('partial failure still returns ok', snap.ok, true)
+  eq('partial failure incomplete flag', snap.incomplete, true)
+  eq('partial failure failed count', snap.failedSessions, 1)
+  eq('partial failure scanned excludes unreadable', snap.scannedSessions, 2)
+  check('partial failure keeps readable sessions', snap.sessions.length === 2)
+  // A successful refresh clears the warning.
+  c.state.failReads.delete('session-b')
+  const fixed = (await c.getJson('all', true)).json
+  eq('recovered refresh clears incomplete', fixed.incomplete, false)
+  eq('recovered refresh includes session', fixed.stats.sessions, 3)
+}
+{
+  const c = makeContext(baseEntries())
+  c.state.listError = new Error('listing unavailable')
+  apply(c.ctx)
+  const snap = (await c.getJson('all')).json
+  eq('list failure returns ok + incomplete', snap.incomplete, true)
+  eq('list failure no counted sessions', snap.stats.sessions, 0)
+  eq('list failure scannedSessions 0', snap.scannedSessions, 0)
+  eq('list failure failedSessions reports scan', snap.failedSessions, 1)
+  c.state.listError = null
+  const fixed = (await c.getJson('all', true)).json
+  eq('refresh after list failure recovers', fixed.incomplete, false)
+  eq('refresh after list failure finds sessions', fixed.stats.sessions, 3)
+}
+
+// A failed initial read plus a live event must not leave a permanently partial ledger:
+// the next successful refresh rebuilds it in full and clears the warning.
+{
+  const entries = baseEntries()
+  const c = makeContext(entries)
+  c.state.failReads.add('session-a')
+  apply(c.ctx)
+  const initial = (await c.getJson('all')).json
+  eq('initial partial scan has warning', initial.incomplete, true)
+  eq('unreadable session is absent from initial snapshot', initial.sessions.some((s) => s.id === 'session-a'), false)
+  const late = msg(4, hours(1), 3, 1, 'opencode-go', flash, { inputTokens: 1234, outputTokens: 4321 })
+  c.corpus.get('session-a').events.push(late)
+  c.state.listener({ id: 'session-a', header: baseEntries()[0].header }, late)
+  const partial = (await c.getJson('all')).json
+  check('live event creates a partial ledger while prior read failure is unresolved', partial.sessions.some((s) => s.id === 'session-a'))
+  eq('partial ledger shows warning', partial.incomplete, true)
+  c.state.failReads.delete('session-a')
+  const fixed = (await c.getJson('all', true)).json
+  eq('successful refresh clears partial-read warning', fixed.incomplete, false)
+  eq('refresh replaces partial live ledger with complete log including prefix usage', fixed.sessions.find((s) => s.id === 'session-a').tokens.totalTokens, 2300000 + 1234 + 4321)
+}
+
+// ------------------------------------------------------------------ buffered live events during a slow initial scan
+{
+  const c = makeContext(baseEntries())
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  c.state.readGate = async (id) => { if (id === 'session-a') await gate }
+  apply(c.ctx)
+  await Promise.resolve()
+  await Promise.resolve()
+  // 'session-a' cannot be read until the gate opens; emit the next seq before that.
+  const liveEvent = msg(4, days(1) + 1000, 3, 1, 'opencode-go', flash, { inputTokens: 111111, outputTokens: 222222 })
+  c.state.listener({ id: 'session-a', header: baseEntries()[0].header }, liveEvent)
+  // Re-deliver while still buffered; seq dedup later should ignore one.
+  c.state.listener({ id: 'session-a', header: baseEntries()[0].header }, liveEvent)
+  release()
+  const snap = (await c.getJson('all')).json
+  const a = snap.sessions.find((s) => s.id === 'session-a')
+  eq('buffered live event added once after initial snapshot', a.tokens.totalTokens, 2_300_000 + 111_111 + 222_222)
+  eq('buffered duplicate seq falls out once', a.requests, 3)
+}
+
+// A forked child inherits title/model metadata but not the parent's billed usage.
+{
+  const events = [
+    { type: 'request/header', seq: 0, time: hours(3), data: { header: { config: { provider: 'inherited-provider', model: 'deepseek-v4-pro' } } } },
+    { type: 'session/title', seq: 1, time: hours(3), data: { title: 'Inherited title', source: { kind: 'user' } } },
+    msg(2, hours(3), 1, 1, 'inherited-provider', 'deepseek-v4-pro', { inputTokens: 9000000, outputTokens: 9000000 }),
+    // First owned attempt has no request/header or source of its own; it must inherit the route.
+    { type: 'assistant/attempt', seq: 3, time: hours(1), data: { turn: 1, step: 1, stream: [{ type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 1000, outputTokens: 1000 } } }] } },
+  ]
+  const c = makeContext([{
+    header: { id: 'session-fork-meta', createdAt: days(2), cwd: 'C:\\work\\fork', origin: 'subagent', parentSession: 'session-a', isSeeded: true, version: 4 },
+    inheritedEventCount: 3,
+    events,
+  }])
+  apply(c.ctx)
+  const snap = (await c.getJson('all')).json
+  const child = snap.sessions.find((s) => s.id === 'session-fork-meta')
+  check('forked child exists', Boolean(child))
+  eq('inherited title is retained when child never renames', child.title, 'Inherited title')
+  eq('inherited route is retained when child has no own header', child.model, 'deepseek-v4-pro')
+  eq('inherited provider is retained', child.provider, 'inherited-provider')
+  eq('model family from inherited route is pro', snap.models[0].family, 'pro')
+  eq('inherited usage is excluded from child tokens', child.tokens.totalTokens, 2000)
+  eq('first owned attempt is priced with inherited Pro rates', child.costNano, costNanoFor('deepseek-v4-pro', { input: 1000, read: 0, write: 0, output: 1000 }, hours(1)))
+  check('child marked inheritedExcluded', child.inheritedExcluded === true)
+}
+
+console.log(`host checks: ${checks - failures}/${checks} passed`)
+if (failures > 0) { console.log('FAILURES', failures); process.exit(1) }
+console.log('HOST TESTS PASSED')
