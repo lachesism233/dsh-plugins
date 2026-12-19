@@ -96,17 +96,15 @@ const baseEntries = () => [
     header: { id: 'session-child', createdAt: days(2), cwd: 'C:\\work\\beta', origin: 'subagent', delegationDepth: 1, parentSession: 'session-a', isSeeded: true, version: 4 },
     inheritedEventCount: 2,
     events: [
-      // Inherited prefix from the parent: must not be counted.
       { type: 'session/title', seq: 0, time: days(3), data: { title: 'Inherited title', source: { kind: 'user' } } },
       msg(1, days(3), 1, 1, 'opencode-go', flash, { inputTokens: 9000000, outputTokens: 9000000 }),
-      // Own events.
       { type: 'session/title', seq: 2, time: days(2), data: { title: 'Owned child', source: { kind: 'user' } } },
       msg(3, days(2), 1, 1, 'opencode-go', flash, { inputTokens: 200000, outputTokens: 100000 }),
     ],
   },
 ]
 
-// ------------------------------------------------------------------ baseline scan
+// baseline scan
 {
   const c = makeContext(baseEntries())
   check('inject declares webServer + sessionQuery', Array.isArray(inject) && inject.includes('webServer') && inject.includes('sessionQuery'))
@@ -144,7 +142,6 @@ const baseEntries = () => [
   eq('workspace alpha + beta', snap.workspaces.map((w) => w.name).sort().join(','), 'alpha,beta')
   eq('filter request budget: three sessions read once', [...c.state.reads.values()].reduce((a, b) => a + b, 0), 3)
 
-  // Each range's sums agree with its own slices.
   const week = (await c.getJson('7d')).json
   const month = (await c.getJson('30d')).json
   eq('7d excludes 10-day-old sample', week.stats.tokens.totalTokens, snap.stats.tokens.totalTokens - 1500000)
@@ -158,7 +155,6 @@ const baseEntries = () => [
   check('snapshot includes pricing rates', snap.pricing && snap.pricing.rates && snap.pricing.rates.flash)
   check('snapshot day labels use Beijing date', snap.days.at(-1).date === dayKey(now) || snap.days.at(-1).date === day(0))
 
-  // HEAD and method/argument handling.
   const head = await c.call('HEAD', SNAPSHOT_ROUTE)
   eq('HEAD status', head.status, 200)
   eq('HEAD empty body', head.body, '')
@@ -169,10 +165,8 @@ const baseEntries = () => [
   const bad = await c.getJson('1y')
   eq('invalid range 400', bad.status, 400)
   eq('invalid range error code', bad.json.error, 'invalid-range')
-  eq('invalid range allowed list', bad.json.allowed.join(','), 'all,30d,7d')
+eq('invalid range allowed list', bad.json.allowed.join(','), 'all,30d,7d,today')
 
-  // Live new session, not present in the initial corpus. A real listSessions()
-  // includes live sessions; mirror that in the fake corpus so a full rebuild sees it.
   const liveHeader = { id: 'session-live', createdAt: now, cwd: 'C:\\live', origin: 'user', version: 4 }
   const liveEvents = [
     { type: 'session/title', seq: 0, time: hours(1), data: { title: 'Live session', source: { kind: 'user' } } },
@@ -187,12 +181,10 @@ const baseEntries = () => [
   eq('live session title', afterLive.sessions.find((s) => s.id === 'session-live').title, 'Live session')
   eq('live session cwd', afterLive.sessions.find((s) => s.id === 'session-live').cwd, 'C:\\live')
   eq('live tokens added', afterLive.stats.tokens.totalTokens, snap.stats.tokens.totalTokens + 10000)
-  // Re-delivery of the same seq is ignored.
   c.state.listener({ id: 'session-live', header: liveHeader }, msg(1, hours(1), 1, 1, 'opencode-go', flash, { inputTokens: 7000, outputTokens: 3000 }))
   const afterDup = (await c.getJson('all')).json
   eq('duplicate live seq ignored', afterDup.stats.tokens.totalTokens, afterLive.stats.tokens.totalTokens)
 
-  // External changes picked up by an explicit refresh rescan.
   const extra = {
     header: { id: 'session-external', createdAt: now, cwd: 'C:\\external', origin: 'user', version: 4 },
     events: [{ type: 'session/title', seq: 0, time: hours(2), data: { title: 'Other process', source: { kind: 'user' } } }, msg(1, hours(2), 1, 1, 'opencode-go', flash, { inputTokens: 2000, outputTokens: 1000 })],
@@ -209,8 +201,6 @@ const baseEntries = () => [
   eq('full rebuild reads the live session through live-preferred readSession', c.state.reads.get('session-live') || 0, 1)
   check('refresh re-reads historical sessions', (c.state.reads.get('session-a') || 0) >= 2)
 
-  // A session that was live can close, be changed, or disappear; a later refresh must reconcile it
-  // instead of exempting it forever because live events had once been observed.
   liveEvents.push(msg(2, hours(0.5), 2, 1, 'opencode-go', flash, { inputTokens: 1000, outputTokens: 500 }))
   c.state.listener({ id: 'session-live', header: liveHeader }, liveEvents[2])
   const liveClosed = (await c.getJson('all', true)).json
@@ -221,7 +211,7 @@ const baseEntries = () => [
   eq('scanned count updates after removal', liveDeleted.scannedSessions, 3)
 }
 
-// ------------------------------------------------------------------ partial failure and failed list
+// partial failure and failed list
 {
   const entries = baseEntries()
   const c = makeContext(entries)
@@ -233,7 +223,6 @@ const baseEntries = () => [
   eq('partial failure failed count', snap.failedSessions, 1)
   eq('partial failure scanned excludes unreadable', snap.scannedSessions, 2)
   check('partial failure keeps readable sessions', snap.sessions.length === 2)
-  // A successful refresh clears the warning.
   c.state.failReads.delete('session-b')
   const fixed = (await c.getJson('all', true)).json
   eq('recovered refresh clears incomplete', fixed.incomplete, false)
@@ -276,7 +265,7 @@ const baseEntries = () => [
   eq('refresh replaces partial live ledger with complete log including prefix usage', fixed.sessions.find((s) => s.id === 'session-a').tokens.totalTokens, 2300000 + 1234 + 4321)
 }
 
-// ------------------------------------------------------------------ buffered live events during a slow initial scan
+// buffered live events during a slow initial scan
 {
   const c = makeContext(baseEntries())
   let release
@@ -285,10 +274,8 @@ const baseEntries = () => [
   apply(c.ctx)
   await Promise.resolve()
   await Promise.resolve()
-  // 'session-a' cannot be read until the gate opens; emit the next seq before that.
   const liveEvent = msg(4, days(1) + 1000, 3, 1, 'opencode-go', flash, { inputTokens: 111111, outputTokens: 222222 })
   c.state.listener({ id: 'session-a', header: baseEntries()[0].header }, liveEvent)
-  // Re-deliver while still buffered; seq dedup later should ignore one.
   c.state.listener({ id: 'session-a', header: baseEntries()[0].header }, liveEvent)
   release()
   const snap = (await c.getJson('all')).json
@@ -303,7 +290,6 @@ const baseEntries = () => [
     { type: 'request/header', seq: 0, time: hours(3), data: { header: { config: { provider: 'inherited-provider', model: 'deepseek-v4-pro' } } } },
     { type: 'session/title', seq: 1, time: hours(3), data: { title: 'Inherited title', source: { kind: 'user' } } },
     msg(2, hours(3), 1, 1, 'inherited-provider', 'deepseek-v4-pro', { inputTokens: 9000000, outputTokens: 9000000 }),
-    // First owned attempt has no request/header or source of its own; it must inherit the route.
     { type: 'assistant/attempt', seq: 3, time: hours(1), data: { turn: 1, step: 1, stream: [{ type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 1000, outputTokens: 1000 } } }] } },
   ]
   const c = makeContext([{
@@ -322,6 +308,43 @@ const baseEntries = () => [
   eq('inherited usage is excluded from child tokens', child.tokens.totalTokens, 2000)
   eq('first owned attempt is priced with inherited Pro rates', child.costNano, costNanoFor('deepseek-v4-pro', { input: 1000, read: 0, write: 0, output: 1000 }, hours(1)))
   check('child marked inheritedExcluded', child.inheritedExcluded === true)
+}
+
+// Today range only counts samples from the current Beijing calendar day.
+{
+  const todaySampleTime = now - 1000
+  const c = makeContext([
+    {
+      header: { id: 'session-today', createdAt: days(3), cwd: 'C:\\work\\today', origin: 'user', version: 4 },
+      events: [
+        { type: 'session/title', seq: 0, time: todaySampleTime, data: { title: 'Today work', source: { kind: 'user' } } },
+        msg(1, days(1), 1, 1, 'opencode-go', flash, { inputTokens: 5000, outputTokens: 500 }),
+        msg(2, todaySampleTime, 2, 1, 'opencode-go', flash, { inputTokens: 1000, outputTokens: 100 }),
+      ],
+    },
+    {
+      header: { id: 'session-older', createdAt: days(45), cwd: 'C:\\work\\old', origin: 'user', version: 4 },
+      events: [msg(0, days(40), 1, 1, 'opencode-go', flash, { inputTokens: 7000, outputTokens: 700 })],
+    },
+  ])
+  apply(c.ctx)
+  const today = (await c.getJson('today')).json
+  eq('today range id', today.range.id, 'today')
+  eq('today window is one Beijing date', today.range.startDate + '..' + today.range.endDate, day(0) + '..' + day(0))
+  eq('today range requests', today.stats.requests, 1)
+  eq('today range sessions', today.stats.sessions, 1)
+  eq('today range tokens', today.stats.tokens.totalTokens, 1100)
+  eq('today range cost', today.stats.costNano, costNanoFor(flash, { input: 1000, read: 0, write: 0, output: 100 }, todaySampleTime))
+  eq('today range days length', today.days.length, 1)
+  eq('today range single day date', today.days[0].date, day(0))
+  eq('today range day tokens', today.days[0].tokens, today.stats.tokens.totalTokens)
+  eq('today model sum', today.models.reduce((s, m) => s + m.costNano, 0), today.stats.costNano)
+  eq('today origin sum', today.origins.reduce((s, o) => s + o.costNano, 0), today.stats.costNano)
+  const week = (await c.getJson('7d')).json
+  eq('7d includes yesterday plus today only', week.stats.tokens.totalTokens, 1100 + 5500)
+  eq('7d has more requests than today', week.stats.requests, 2)
+  const all = (await c.getJson('all')).json
+  eq('all also includes older session', all.stats.tokens.totalTokens, 1100 + 5500 + 7700)
 }
 
 console.log(`host checks: ${checks - failures}/${checks} passed`)

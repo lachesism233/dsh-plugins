@@ -1,6 +1,4 @@
-// Client integration tests with real React + jsdom and real local snapshots.
-// These exercise slot registration, rendering, filters, sorting, expansion, toggles,
-// refresh/failure recovery, the sidebar indicator, and the composer shortcut.
+// Client integration tests: real React + jsdom against local DSH snapshots.
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
@@ -34,7 +32,7 @@ function eq(name, actual, expected) {
   check(name + ' [' + JSON.stringify(actual) + ']', Object.is(actual, expected), 'expected ' + JSON.stringify(expected))
 }
 
-// ------------------------------------------------------------------ input data
+// input data
 const rootDir = path.join(process.env.DSH_HOME, 'sessions')
 const files = []
 function walk(dir) {
@@ -60,6 +58,7 @@ for (const file of files) {
 const now = Date.now()
 const snaps = {
   all: buildSnapshot(ledgers, { now, range: 'all' }),
+  today: buildSnapshot(ledgers, { now, range: 'today' }),
   '7d': buildSnapshot(ledgers, { now, range: '7d' }),
   '30d': buildSnapshot(ledgers, { now, range: '30d' }),
 }
@@ -91,7 +90,7 @@ function compactDatesForTest(from, to) {
   return from === to ? one(from) : one(from) + '–' + one(to)
 }
 
-// ------------------------------------------------------------------ jsdom + module harness
+// jsdom + module harness
 const textNodes = new WeakMap()
 dom.window.fetch = async (url, init) => {
   if (!activeFetch) throw new Error('no fetch stub')
@@ -281,7 +280,7 @@ function btnText(root, selector, text) {
   return Array.from(root.querySelectorAll(selector)).find((el) => el.textContent.trim() === text)
 }
 
-// ------------------------------------------------------------------ 1. registration + dictionaries + sidebar indicator
+// 1. registration + dictionaries + sidebar badge
 {
   const app = await makeApp()
   const dicts = app.dictionaries()
@@ -315,13 +314,11 @@ function btnText(root, selector, text) {
   check('sidebar label follows active locale (en)', iconReg.options.label() === 'Usage & cost')
   app.setLocale('zh')
 
-  // Icon at the size the sidebar requests.
   const icon = await render(app, iconReg, { size: 16, active: true })
   const svg = icon.container.querySelector('svg')
   check('sidebar icon renders an svg', Boolean(svg) && svg.getAttribute('width') === '16' && svg.getAttribute('aria-hidden') === 'true')
   eq('icon has no click handler of its own (sidebar owns the row)', icon.props.onClick, undefined)
 
-  // Trailing costs in the sidebar, fetched from the shared snapshot store.
   const trailing = await render(app, trailingReg, { wide: true, active: false })
   await flush()
   const costEl = trailing.container.querySelector('[data-luc-sidebar-cost]')
@@ -334,7 +331,6 @@ function btnText(root, selector, text) {
   eq('fetch credentials same-origin', app.fetchCalls[0].init.credentials, 'same-origin')
   eq('fetch cache no-store', app.fetchCalls[0].init.cache, 'no-store')
   check('one shared polling interval at 15s for trailing subscribers', intervals.filter((i) => !i.cleared && i.ms === 15000).length === 1, JSON.stringify(intervals))
-  // Narrow/collapsed sidebar renders no trailing text.
   const trailingNarrow = await render(app, trailingReg, { wide: false, active: false })
   await flush()
   eq('collapsed sidebar has no trailing cost', trailingNarrow.container.textContent, '')
@@ -344,7 +340,7 @@ function btnText(root, selector, text) {
   eq('no console errors in registration/sidebar test', consoleErrors.length, 0)
 }
 
-// ------------------------------------------------------------------ 2. dashboard initial render, content, methodology
+// 2. dashboard initial render, content, methodology
 const all = snaps.all
 {
   const app = await makeApp()
@@ -354,7 +350,7 @@ const all = snaps.all
   eq('dashboard issues one range=all fetch', app.fetchCalls.filter((c) => c.url.includes('range=all')).length, 1)
   check('dashboard title', root.querySelector('.luc-title').textContent === '用量与费用')
   check('eyebrow present', root.querySelector('.luc-eyebrow').textContent.includes('本机用量账本'))
-  check('range labels present', textOf(root.querySelector('.luc-toolbar')).includes('全部') && textOf(root.querySelector('.luc-toolbar')).includes('近 30 天') && textOf(root.querySelector('.luc-toolbar')).includes('近 7 天'))
+  check('range labels present', ['今天', '近 7 天', '近 30 天', '全部'].every((label) => btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', label)))
   check('range summary shows Beijing date span', root.querySelector('.luc-toolbar-range').textContent.includes(all.range.startDate) && root.querySelector('.luc-toolbar-range').textContent.includes(all.range.endDate) && root.querySelector('.luc-toolbar-range').textContent.includes('北京时间'))
   eq('estimated total cost rendered', root.querySelector('.luc-hero-value').textContent, yuan(all.stats.costNano))
   check('estimate disclaimer is visible', textOf(root.querySelector('.luc-hero-cost')).includes('不是实际账单'))
@@ -411,11 +407,9 @@ const all = snaps.all
   eq('all locale keys resolved on initial dashboard', app.missing.size, 0)
   eq('no React console errors on initial dashboard', consoleErrors.length, 0)
 
-  // ---------------------------------------------------------------- interactions on the same view
   const table = () => root.querySelector('.luc-table')
   const rowTitles = () => Array.from(root.querySelectorAll('.luc-table-row .luc-session-title-text')).map((el) => el.textContent)
 
-  // Search by the unique tail of the most expensive session id.
   const targetSession = all.sessions[0]
   const search = root.querySelector('.luc-search-input')
   await typeInput(app, search, targetSession.id.slice(-8))
@@ -425,7 +419,6 @@ const all = snaps.all
   await click(app, root.querySelector('.luc-search-clear'))
   eq('clearing search restores all rows', root.querySelectorAll('.luc-table-row').length, all.sessions.length)
 
-  // Sort by tokens descending then ascending.
   const tokenHeader = Array.from(root.querySelectorAll('.luc-sort-btn')).find((b) => b.textContent.includes('Token'))
   await click(app, tokenHeader)
   const tokenDesc = all.sessions.slice().sort((a, b) => (b.tokens.totalTokens - a.tokens.totalTokens) || (b.costNano - a.costNano))
@@ -434,13 +427,11 @@ const all = snaps.all
   await click(app, tokenHeader)
   const tokenAsc = all.sessions.slice().sort((a, b) => (a.tokens.totalTokens - b.tokens.totalTokens) || (b.costNano - a.costNano))
   eq('token header toggles ascending', rowTitles()[0], tokenAsc[0].title)
-  // Back to cost descending.
   const costHeader = Array.from(root.querySelectorAll('.luc-sort-btn')).find((b) => b.textContent.includes('估算费用'))
   await click(app, costHeader)
   const costDesc = all.sessions.slice().sort((a, b) => (b.costNano - a.costNano) || (b.tokens.totalTokens - a.tokens.totalTokens))
   eq('cost header restores default desc order', rowTitles()[0], costDesc[0].title)
 
-  // Filter by the highest-cost workspace.
   const workspace = all.workspaces[0]
   const wsButton = Array.from(root.querySelectorAll('.luc-rank-card')[1].querySelectorAll('.luc-rank-row')).find((el) => el.getAttribute('title') === workspace.cwd)
   check('top workspace row exists', Boolean(wsButton))
@@ -450,7 +441,6 @@ const all = snaps.all
   check('workspace filter chip appears', textOf(root.querySelector('.luc-filter-chip')).includes('工作区') && textOf(root.querySelector('.luc-filter-chip')).includes(workspace.name))
   eq('active workspace row is pressed', wsButton.getAttribute('aria-pressed'), 'true')
   check('table result reflects filtered count', root.querySelector('.luc-table-result').textContent.includes(`显示 ${wsSessions.length} / ${all.sessions.length}`))
-  // Combine with search to zero results and use empty-state clear-all.
   await typeInput(app, root.querySelector('.luc-search-input'), 'zzzz-no-such-session-zzzz')
   eq('search + filter can produce zero rows', root.querySelectorAll('.luc-table-row').length, 0)
   check('empty state explains and offers clear all', textOf(root.querySelector('.luc-table-empty')).includes('没有符合条件的会话') && Boolean(root.querySelector('.luc-table-empty button')))
@@ -459,7 +449,6 @@ const all = snaps.all
   check('clear all removes filter chip', !root.querySelector('.luc-filter-chip'))
   eq('workspace row no longer pressed', wsButton.getAttribute('aria-pressed'), 'false')
 
-  // Model filter: click active model twice toggles.
   const model = all.models[0]
   const modelButton = Array.from(root.querySelectorAll('.luc-rank-card')[0].querySelectorAll('.luc-rank-row')).find((el) => el.textContent.includes(model.model))
   await click(app, modelButton)
@@ -467,7 +456,6 @@ const all = snaps.all
   await click(app, modelButton)
   eq('clicking active model clears filter', root.querySelectorAll('.luc-table-row').length, all.sessions.length)
 
-  // Expand a session, inspect breakdown, open the underlying session.
   const firstRow = root.querySelector('.luc-table-row')
   const toggle = firstRow.querySelector('.luc-session-toggle')
   await click(app, toggle)
@@ -483,7 +471,6 @@ const all = snaps.all
   await click(app, toggle)
   eq('collapsing removes detail row', root.querySelectorAll('.luc-detail-row').length, 0)
 
-  // Trend metric toggle: peak, footer and formatters must all follow the active metric.
   const trendTokenBtn = btnText(root.querySelector('.luc-trend-card'), '.luc-seg-btn', 'Token')
   await click(app, trendTokenBtn)
   eq('trend toggle switches to tokens', trendTokenBtn.getAttribute('aria-pressed'), 'true')
@@ -499,7 +486,6 @@ const all = snaps.all
   await hover(app, tokenPeakCol, 'mouseout')
   check('leaving a bar restores the token peak readout', textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值') && textOf(root.querySelector('.luc-chart-readout')).includes(tokenPeak.date))
 
-  // Keyboard access + pinning on the trend bars.
   const latestDay = all.days[all.days.length - 1]
   const latestCol = root.querySelector('.luc-trend-card .luc-bar-col[data-date="' + latestDay.date + '"]')
   await focusElement(app, latestCol)
@@ -514,13 +500,11 @@ const all = snaps.all
   eq('clicking the pinned bar unpins it', latestCol.getAttribute('aria-pressed'), 'false')
   check('unpinning restores the token peak label', textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值') && textOf(root.querySelector('.luc-chart-readout')).includes(tokenPeak.date))
 
-  // Composition toggle.
   const mixTokenBtn = btnText(root.querySelector('.luc-mix-card'), '.luc-seg-btn', 'Token 构成')
   await click(app, mixTokenBtn)
   eq('composition toggle switches to tokens', mixTokenBtn.getAttribute('aria-pressed'), 'true')
   eq('donut centre shows compact token total', root.querySelector('.luc-donut-value').textContent, compact(all.stats.tokens.totalTokens))
 
-  // Heatmap hover readout.
   const heatBefore = root.querySelector('.luc-heat-readout').textContent
   const heatCells = root.querySelectorAll('.luc-heat-cell-filled')
   await hover(app, heatCells[0], 'mouseover')
@@ -528,7 +512,6 @@ const all = snaps.all
   check('hovering a heat cell shows its exact label', heatAfter === heatCells[0].getAttribute('aria-label'), heatAfter + ' vs ' + heatCells[0].getAttribute('aria-label'))
   await hover(app, root.querySelector('.luc-heat-grid'), 'mouseout')
   eq('leaving the heatmap restores busiest readout', root.querySelector('.luc-heat-readout').textContent, heatBefore)
-  // Keyboard: focused cells show their label, arrows move focus inside the roving tab stop, and blur restores the overview.
   const topIndex = all.heatmap.costNano.reduce((best, value, index) => value > all.heatmap.costNano[best] ? index : best, 0)
   const topCell = root.querySelector('.luc-heat-cell[data-heat-index="' + topIndex + '"]')
   await focusElement(app, topCell)
@@ -542,7 +525,21 @@ const all = snaps.all
   await act(async () => { dom.window.document.activeElement.blur(); await delay(25) })
   eq('blurring the heatmap restores the busiest readout', root.querySelector('.luc-heat-readout').textContent, heatBefore)
 
-  // Range switch fetches range=7d and recomputes the dashboard.
+  const rangeToday = btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', '今天')
+  await click(app, rangeToday)
+  await flush(60)
+  check('switching range requests range=today', app.fetchCalls.some((c) => c.url.endsWith('range=today')))
+  eq('range today active state', rangeToday.getAttribute('aria-pressed'), 'true')
+  check('today range summary shows today for start and end', root.querySelector('.luc-toolbar-range').textContent.includes(snaps.today.range.startDate) && root.querySelector('.luc-toolbar-range').textContent.includes(snaps.today.range.endDate) && snaps.today.range.startDate === snaps.today.range.endDate)
+  eq('today chart bars match today snapshot days', root.querySelectorAll('.luc-bar-col').length, snaps.today.days.length)
+  if (snaps.today.stats.requests > 0) {
+    eq('today total cost rendered', root.querySelector('.luc-hero-value').textContent, yuan(snaps.today.stats.costNano))
+    eq('today table rows match snapshot', root.querySelectorAll('.luc-table-row').length, snaps.today.sessions.length)
+    eq('today chart has one day bar', root.querySelectorAll('.luc-bar-col').length, 1)
+  } else {
+    check('today empty state renders when no usage recorded today', textOf(root.querySelector('.luc-empty-card')).includes('这段时间还没有用量记录'))
+  }
+
   const range7 = btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', '近 7 天')
   await click(app, range7)
   await flush(60)
@@ -552,14 +549,12 @@ const all = snaps.all
   eq('7d table rows match snapshot', root.querySelectorAll('.luc-table-row').length, snaps['7d'].sessions.length)
   eq('7d chart bars = 7 days', root.querySelectorAll('.luc-bar-col').length, 7)
   check('7d range summary updated', root.querySelector('.luc-toolbar-range').textContent.includes(snaps['7d'].range.startDate))
-  // Reset search/filter state after range switch (already empty), and range 30d.
   const range30 = btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', '近 30 天')
   await click(app, range30)
   await flush(60)
   check('switching range requests range=30d', app.fetchCalls.some((c) => c.url.includes('range=30d')))
   eq('30d table rows match snapshot', root.querySelectorAll('.luc-table-row').length, snaps['30d'].sessions.length)
   eq('30d chart bars = 30 days', root.querySelectorAll('.luc-bar-col').length, 30)
-  // Back to all (cached; may or may not fetch, but values must be right).
   const rangeAll = btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', '全部')
   await click(app, rangeAll)
   await flush(60)
@@ -570,7 +565,7 @@ const all = snaps.all
   await cleanupApp(app)
 }
 
-// ------------------------------------------------------------------ 3. stale warning + successful refresh
+// 3. stale warning + successful refresh
 {
   const fetchState = makeFetch()
   const app = await makeApp({ fetchState })
@@ -610,7 +605,7 @@ const all = snaps.all
   await cleanupApp(app)
 }
 
-// ------------------------------------------------------------------ 4. initial failure → error card → retry success
+// 4. initial failure → error card → retry success
 {
   const fetchState = makeFetch({ fail: true })
   const app = await makeApp({ fetchState })
@@ -630,7 +625,7 @@ const all = snaps.all
   await cleanupApp(app)
 }
 
-// ------------------------------------------------------------------ 5. customizable sidebar badge + persisted display preferences
+// 5. customizable sidebar badge + persisted display preferences
 {
   const app = await makeApp()
   const mainView = await renderSlot(app, 'main')
@@ -681,11 +676,23 @@ const all = snaps.all
   eq('token metric persisted to localStorage', stored().metric, 'tokens')
   eq('stored range defaults to all', stored().range, 'all')
 
-  // 7d / 30d are computed client-side from the all-range day ledger and must reconcile with host snapshots.
+  const today = sumDays(endDate, endDate)
   const seven = sumDays(start7, endDate)
   const thirty = sumDays(start30, endDate)
+  check('sidebar today ledger sum reconciles with host today snapshot', today.tokens === snaps.today.stats.tokens.totalTokens && today.costNano === snaps.today.stats.costNano, JSON.stringify({ today, hostTokens: snaps.today.stats.tokens.totalTokens, hostCost: snaps.today.stats.costNano }))
   check('sidebar 7d ledger sum reconciles with host 7d snapshot', seven.tokens === snaps['7d'].stats.tokens.totalTokens && seven.costNano === snaps['7d'].stats.costNano, JSON.stringify({ seven, hostTokens: snaps['7d'].stats.tokens.totalTokens, hostCost: snaps['7d'].stats.costNano }))
   check('sidebar 30d ledger sum reconciles with host 30d snapshot', thirty.tokens === snaps['30d'].stats.tokens.totalTokens && thirty.costNano === snaps['30d'].stats.costNano, JSON.stringify({ thirty, hostTokens: snaps['30d'].stats.tokens.totalTokens, hostCost: snaps['30d'].stats.costNano }))
+
+  await click(app, valueButton('统计范围', '今天'))
+  eq('today token badge shows range + tokens', costEl().textContent, '今天 · ' + compact(today.tokens) + ' tok')
+  eq('sidebar badge data attribute records today', costEl().getAttribute('data-luc-sidebar-range'), 'today')
+  eq('today range preference persisted', stored().range, 'today')
+  check('today badge title has range name, today date and token value', costEl().title.includes('范围：今天（' + endDate + ' → ' + endDate + '，北京时间）') && costEl().title.includes('Token 用量：' + compact(today.tokens)), costEl().title)
+  eq('popover preview follows today selection', preview().textContent, costEl().textContent)
+  await click(app, valueButton('显示指标', '费用'))
+  eq('today cost badge shows range + estimated cost', costEl().textContent, '今天 · ' + yuan(today.costNano))
+  check('today cost badge title gives estimated cost for the single day', costEl().title.includes('估算费用：' + yuan(today.costNano)) && costEl().title.includes('不是实际账单'), costEl().title)
+  await click(app, valueButton('显示指标', 'Token'))
 
   await click(app, valueButton('统计范围', '近 7 天'))
   eq('7d token badge shows range + tokens', costEl().textContent, '近7天 · ' + compact(seven.tokens) + ' tok')
@@ -700,7 +707,6 @@ const all = snaps.all
   eq('30d cost badge shows range + estimated cost', costEl().textContent, '近30天 · ' + yuan(thirty.costNano))
   check('30d cost badge title gives estimated cost and caveat', costEl().title.includes('估算费用：' + yuan(thirty.costNano)) && costEl().title.includes('按 DeepSeek 公开牌价估算，不是实际账单'), costEl().title)
 
-  // Custom inclusive Beijing-date range.
   await click(app, valueButton('统计范围', '自定义'))
   const allSummary = sumDays(all.range.startDate, endDate)
   const fullLabel = compactDatesForTest(all.range.startDate, endDate)
@@ -718,7 +724,6 @@ const all = snaps.all
   eq('custom range stored in localStorage', stored().range + ':' + stored().from + ':' + stored().to, 'custom:' + fromDate + ':' + toDate)
   check('custom badge title names the custom range and both dates', costEl().title.includes('范围：自定义（' + fromDate + ' → ' + toDate + '，北京时间）') && costEl().title.includes('估算费用：' + yuan(custom.costNano)), costEl().title)
 
-  // Invalid ordering is rejected without corrupting the last valid badge/preferences.
   await typeInput(app, dateInputs()[0], all.days[20].date)
   const badAlert = popover().querySelector('[role="alert"]')
   check('start date after end date shows an inline error', Boolean(badAlert) && badAlert.textContent.includes('开始日期不能晚于结束日期'), badAlert ? badAlert.textContent : 'no alert')
@@ -733,7 +738,6 @@ const all = snaps.all
   check('fixing the custom dates clears input invalid/describedby state', dateInputs().every((input) => input.getAttribute('aria-invalid') === null && input.getAttribute('aria-describedby') === null))
   eq('fixed custom dates restore the expected badge', costEl().textContent, customLabel + ' · ' + yuan(custom.costNano))
 
-  // Dates outside the recorded coverage are rejected rather than silently reporting a partial/zero total.
   const beforeCoverage = shiftDateForTest(all.range.startDate, -1)
   await typeInput(app, dateInputs()[0], beforeCoverage)
   let coverageAlert = popover().querySelector('[role="alert"]')
@@ -752,12 +756,10 @@ const all = snaps.all
   await typeInput(app, dateInputs()[1], toDate)
   check('restoring the end date clears the coverage error', !popover().querySelector('[role="alert"]'))
 
-  // Switch the custom range to tokens, then verify persistence across a fresh app instance.
   await click(app, valueButton('显示指标', 'Token'))
   const customTokenText = customLabel + ' · ' + compact(custom.tokens) + ' tok'
   eq('custom-range token badge shows compact range + tokens', costEl().textContent, customTokenText)
 
-  // Outside pointerdown and Escape close the popover.
   await act(async () => {
     dom.window.document.body.dispatchEvent(new dom.window.Event('pointerdown', { bubbles: true }))
     await delay(25)
@@ -775,7 +777,6 @@ const all = snaps.all
   eq('no React errors in customization test', consoleErrors.length, 0)
   await cleanupApp(app)
 
-  // A fresh page/app boot restores the metric + custom date range + tokens from localStorage.
   const app2 = await makeApp({ keepStorage: true })
   const trailing2 = await renderSlot(app2, 'sidebar.panellist.trailing', { wide: true, active: false })
   const main2 = await renderSlot(app2, 'main')
@@ -787,7 +788,6 @@ const all = snaps.all
   eq('persisted settings do not trigger an extra all fetch on mount', app2.fetchCalls.filter((c) => c.url === '/dsh-local-usage/snapshot?range=all').length, 1)
   await cleanupApp(app2)
 
-  // Invalid stored custom dates fall back to the full default, not a broken or partially applied custom range.
   dom.window.localStorage.setItem('dsh.localUsageCost.sidebarDisplay.v1', JSON.stringify({ metric: 'tokens', range: 'custom', from: '2026-12-17', to: '2026-12-01' }))
   const appInvalid = await makeApp({ keepStorage: true })
   const trailingInvalid = await renderSlot(appInvalid, 'sidebar.panellist.trailing', { wide: true, active: false })
@@ -797,7 +797,6 @@ const all = snaps.all
   eq('invalid stored custom range resets metric and range attributes', invalidCost.getAttribute('data-luc-sidebar-metric') + ':' + invalidCost.getAttribute('data-luc-sidebar-range'), 'cost:all')
   await cleanupApp(appInvalid)
 
-  // A valid stored custom range that falls outside current coverage must not silently present a partial/zero sum.
   const outsideFrom = shiftDateForTest(all.range.startDate, -12)
   const outsideTo = shiftDateForTest(all.range.startDate, -7)
   const outsideLabel = compactDatesForTest(outsideFrom, outsideTo)
@@ -815,7 +814,6 @@ const all = snaps.all
   check('out-of-coverage date inputs expose aria-invalid/describedby', Array.from(mainOutside.container.querySelectorAll('.luc-display-date-input')).every((input) => input.getAttribute('aria-invalid') === 'true' && input.getAttribute('aria-describedby') === 'luc-display-date-error'))
   await cleanupApp(appOutside)
 
-  // Corrupt storage falls back to safe defaults instead of breaking the sidebar.
   dom.window.localStorage.setItem('dsh.localUsageCost.sidebarDisplay.v1', '{broken json')
   const app3 = await makeApp({ keepStorage: true })
   const trailing3 = await renderSlot(app3, 'sidebar.panellist.trailing', { wide: true, active: false })
@@ -825,10 +823,8 @@ const all = snaps.all
 }
 
 
-// ------------------------------------------------------------------ 6b. synthetic drilldown regressions
+// 6b. synthetic drilldown regressions
 {
-  // Deliberately make the cost peak and token peak different, and give one
-  // session two contributing models while keeping a single primary model.
   const mixed = JSON.parse(JSON.stringify(snaps.all))
   const firstDay = mixed.days[0]
   const secondDay = mixed.days[1]
@@ -881,7 +877,6 @@ const all = snaps.all
   eq('model filter uses contributed modelKeys instead of only the primary model', root.querySelectorAll('.luc-table-row').length, 1)
   eq('mixed-model session remains visible under its secondary model', root.querySelector('.luc-table-row .luc-session-title-text').textContent, multi.title)
   check('mixed-model row says how many models contributed', textOf(root.querySelector('.luc-table-row')).includes('共 2 个模型') || Array.from(root.querySelectorAll('.luc-table-row')).some((row) => textOf(row).includes('共 2 个模型')))
-  // Removing the model filter and searching the secondary model's name must also find the session.
   await click(app, proButton)
   await typeInput(app, root.querySelector('.luc-search-input'), 'fake-provider')
   eq('search matches a mixed-model session by its secondary model name', root.querySelectorAll('.luc-table-row').length, 1)
@@ -891,7 +886,7 @@ const all = snaps.all
   await cleanupApp(app)
 }
 
-// ------------------------------------------------------------------ 7. English locale renders without missing keys
+// 7. English locale renders without missing keys
 {
   const app = await makeApp({ locale: 'en' })
   const view = await renderSlot(app, 'main')
@@ -906,6 +901,7 @@ const all = snaps.all
   await click(app, view.container.querySelector('.luc-display-trigger'))
   const settingsText = textOf(view.container.querySelector('.luc-display-popover'))
   check('English customization panel copy', settingsText.includes('Sidebar badge') && settingsText.includes('Metric') && settingsText.includes('Period') && settingsText.includes('Custom') && settingsText.includes('Badge preview') && settingsText.includes('Changes only the sidebar badge'))
+  check('English Today option available in both dashboard and badge settings', Boolean(btnText(view.container.querySelector('.luc-toolbar'), '.luc-seg-btn', 'Today')) && Boolean(btnText(view.container.querySelector('.luc-display-popover'), '.luc-seg-btn', 'Today')))
   await click(app, btnText(view.container.querySelector('.luc-display-popover'), '.luc-seg-btn', 'Tokens'))
   eq('English token badge shows range + tokens', trailing.container.querySelector('[data-luc-sidebar-cost]').textContent, 'All · ' + compact(all.stats.tokens.totalTokens) + ' tok')
   check('English token trigger summary', view.container.querySelector('.luc-display-trigger').textContent.includes('All · Tokens'))

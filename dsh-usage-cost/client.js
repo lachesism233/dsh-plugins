@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     const NS = 'localUsageCost'
     const PANEL_ID = 'usage-cost'
     const SNAPSHOT_URL = '/dsh-local-usage/snapshot'
-    const RANGES = ['all', '30d', '7d']
+    const RANGES = ['today', '7d', '30d', 'all']
     const REFRESH_MS = 15000
     const WEEKDAY_KEYS = ['weekday.0', 'weekday.1', 'weekday.2', 'weekday.3', 'weekday.4', 'weekday.5', 'weekday.6']
     const ORIGIN_KEYS = { user: 'origin.user', subagent: 'origin.subagent', side: 'origin.side', rewind: 'origin.rewind' }
@@ -19,6 +19,7 @@ window.__ModuleLoader__.load({
       title: '用量与费用',
       subtitle: '把每一次模型调用的 token 和估算花费，摊开来看。',
       'range.aria': '统计范围',
+      'range.today': '今天',
       'range.all': '全部',
       'range.30d': '近 30 天',
       'range.7d': '近 7 天',
@@ -195,6 +196,7 @@ window.__ModuleLoader__.load({
       'sidebar.metricLabel': '显示指标',
       'sidebar.rangeLabel': '统计范围',
       'sidebar.rangeCustom': '自定义',
+      'sidebar.rangeToday': '今天',
       'sidebar.rangeAll': '全部',
       'sidebar.range30': '近30天',
       'sidebar.range7': '近7天',
@@ -222,6 +224,7 @@ window.__ModuleLoader__.load({
       title: 'Usage & cost',
       subtitle: "Every model call's tokens and estimated spend, laid out in the open.",
       'range.aria': 'Time range',
+      'range.today': 'Today',
       'range.all': 'All time',
       'range.30d': 'Last 30 days',
       'range.7d': 'Last 7 days',
@@ -398,6 +401,7 @@ window.__ModuleLoader__.load({
       'sidebar.metricLabel': 'Metric',
       'sidebar.rangeLabel': 'Period',
       'sidebar.rangeCustom': 'Custom',
+      'sidebar.rangeToday': 'Today',
       'sidebar.rangeAll': 'All',
       'sidebar.range30': '30d',
       'sidebar.range7': '7d',
@@ -434,8 +438,6 @@ window.__ModuleLoader__.load({
         return value
       }
     }
-
-    /* ------------------------------------------------------------------ number & date formatting */
 
     function pad2(value) {
       return String(value).padStart(2, '0')
@@ -597,8 +599,6 @@ window.__ModuleLoader__.load({
         requests: requests[top],
       }
     }
-
-    /* ------------------------------------------------------------------ snapshot store */
 
     function createUsageStore() {
       const states = {}
@@ -772,8 +772,6 @@ window.__ModuleLoader__.load({
       return { range, ...(store && typeof store.get === 'function' ? store.get(range) : EMPTY_STATE) }
     }
 
-    /* ------------------------------------------------------------------ icons */
-
     function PanelIcon(props) {
       const size = typeof props.size === 'number' ? props.size : 18
       return h('svg', {
@@ -842,11 +840,9 @@ window.__ModuleLoader__.load({
       }))
     }
 
-    /* ------------------------------------------------------------------ sidebar display settings + badge */
-
     const DISPLAY_PREFS_KEY = 'dsh.localUsageCost.sidebarDisplay.v1'
     const DEFAULT_DISPLAY_PREFS = Object.freeze({ metric: 'cost', range: 'all', from: '', to: '' })
-    const DISPLAY_RANGES = ['all', '30d', '7d', 'custom']
+    const DISPLAY_RANGES = ['all', '30d', '7d', 'today', 'custom']
 
     function isIsoDate(value) {
       if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
@@ -940,6 +936,7 @@ window.__ModuleLoader__.load({
 
     function sidebarRangeShort(t, prefs) {
       if (prefs.range === 'all') return t('sidebar.rangeAll')
+      if (prefs.range === 'today') return t('sidebar.rangeToday')
       if (prefs.range === '30d') return t('sidebar.range30')
       if (prefs.range === '7d') return t('sidebar.range7')
       if (isIsoDate(prefs.from) && isIsoDate(prefs.to) && prefs.from <= prefs.to) {
@@ -951,6 +948,7 @@ window.__ModuleLoader__.load({
     function sidebarWindow(snap, prefs) {
       if (!snap || !snap.range) return { startDate: '', endDate: '' }
       const endDate = snap.range.endDate
+      if (prefs.range === 'today') return { startDate: endDate, endDate }
       if (prefs.range === '7d') return { startDate: shiftIsoDate(endDate, -6), endDate }
       if (prefs.range === '30d') return { startDate: shiftIsoDate(endDate, -29), endDate }
       if (prefs.range === 'custom' && isIsoDate(prefs.from) && isIsoDate(prefs.to)) {
@@ -959,7 +957,7 @@ window.__ModuleLoader__.load({
       return { startDate: snap.range.startDate || endDate, endDate }
     }
 
-    /** Date span actually covered by the all-range day ledger, or null when nothing is recorded. */
+    // Date span actually covered by the all-range day ledger, or null when there are no days.
     function sidebarCoverage(snap) {
       if (!snap || !snap.range || !Array.isArray(snap.days) || snap.days.length === 0) return null
       const { startDate, endDate } = snap.range
@@ -971,10 +969,8 @@ window.__ModuleLoader__.load({
       if (!snap) return null
       const window = sidebarWindow(snap, prefs)
       const coverage = sidebarCoverage(snap)
-      // Presets describe trailing windows whose missing older days are simply zero
-      // usage. A custom date range is an explicit claim over that span: if the
-      // requested dates run outside the recorded coverage, never present a partial
-      // or zero sum as the complete total for those dates.
+      // A custom range is an explicit claim over those dates; never pass off a
+      // partial or zero sum as the complete total when it falls outside coverage.
       if (prefs.range === 'custom' && (!coverage
         || window.startDate < coverage.startDate || window.endDate > coverage.endDate)) {
         return {
@@ -1254,9 +1250,10 @@ window.__ModuleLoader__.load({
             h(Segmented, {
               small: true, ariaLabel: t('sidebar.rangeLabel'), value: prefsState.range, onChange: chooseRange,
               options: [
-                { id: 'all', label: t('range.all') },
-                { id: '30d', label: t('range.30d') },
+                { id: 'today', label: t('range.today') },
                 { id: '7d', label: t('range.7d') },
+                { id: '30d', label: t('range.30d') },
+                { id: 'all', label: t('range.all') },
                 { id: 'custom', label: t('sidebar.rangeCustom') },
               ],
             })),
@@ -1271,9 +1268,6 @@ window.__ModuleLoader__.load({
             h('span', { className: 'luc-display-preview-value', 'data-luc-display-preview': '' }, previewText)),
           h('div', { className: 'luc-display-note' }, t('sidebar.note'))))
     }
-
-
-    /* ------------------------------------------------------------------ shared small pieces */
 
     function CardHead(props) {
       return h('div', { className: 'luc-card-head' },
@@ -1327,8 +1321,6 @@ window.__ModuleLoader__.load({
         h('button', { type: 'button', className: 'luc-btn luc-btn-primary', onClick: props.onRetry }, props.t('retry')))
     }
 
-    /* ------------------------------------------------------------------ header + toolbar */
-
     function DashboardHeader(props) {
       const t = props.t
       const { state, onRefresh, store, prefs } = props
@@ -1375,8 +1367,6 @@ window.__ModuleLoader__.load({
           h('span', { className: 'luc-toolbar-dot', 'aria-hidden': true }),
           h('span', { className: 'luc-toolbar-auto' }, t('autoRefresh'))))
     }
-
-    /* ------------------------------------------------------------------ hero + insights */
 
     function HeroSection(props) {
       const { snap, t } = props
@@ -1441,8 +1431,6 @@ window.__ModuleLoader__.load({
         h('div', { className: 'luc-insight-value' }, item.value),
         h('div', { className: 'luc-insight-sub' }, item.sub))))
     }
-
-    /* ------------------------------------------------------------------ trend chart */
 
     function TrendCard(props) {
       const { snap, t } = props
@@ -1594,9 +1582,6 @@ window.__ModuleLoader__.load({
         footer)
     }
 
-
-    /* ------------------------------------------------------------------ composition */
-
     function CompositionCard(props) {
       const { snap, t } = props
       const [metric, setMetric] = useState('cost')
@@ -1666,8 +1651,6 @@ window.__ModuleLoader__.load({
                 tokens.reasoningTokens > 0 ? h('div', { className: 'luc-callout-fine' }, t('mix.reasoning', { n: formatExact(tokens.reasoningTokens) })) : null)))
       )
     }
-
-    /* ------------------------------------------------------------------ models + origins + workspaces */
 
     function ModelsCard(props) {
       const { snap, t, filter, onFilter } = props
@@ -1772,9 +1755,6 @@ window.__ModuleLoader__.load({
         h('p', { className: 'luc-hint' }, t('ws.clickHint')))
     }
 
-
-    /* ------------------------------------------------------------------ rhythm heatmap */
-
     function RhythmCard(props) {
       const { snap, t } = props
       const [hover, setHover] = useState(-1)
@@ -1877,9 +1857,6 @@ window.__ModuleLoader__.load({
         h('div', { className: 'luc-heat-scroll' }, grid),
         footer)
     }
-
-
-    /* ------------------------------------------------------------------ session ledger */
 
     const SESSION_COLUMNS = [
       { key: 'title', labelKey: 'table.session', dir: 'asc' },
@@ -2100,8 +2077,6 @@ window.__ModuleLoader__.load({
                 })))))
     }
 
-    /* ------------------------------------------------------------------ methodology */
-
     function MethodCard(props) {
       const { snap, t } = props
       const pricing = snap && snap.pricing ? snap.pricing : null
@@ -2139,8 +2114,6 @@ window.__ModuleLoader__.load({
             h('span', null, t('method.checked', { date: pricing.checkedAt })),
             h('span', null, t('method.footer')))))
     }
-
-    /* ------------------------------------------------------------------ dashboard */
 
     function UsageDashboard(props) {
       const t = makeTranslator(props.t)
@@ -2224,8 +2197,6 @@ window.__ModuleLoader__.load({
                   h(MethodCard, { snap, t })))))
     }
 
-    /* ------------------------------------------------------------------ styles */
-
     const CSS = `
 .luc-page {
   --luc-c-input: var(--dsw-alias-brand-primary);
@@ -2275,7 +2246,7 @@ html[data-platform='darwin'] .luc-header { padding-top: calc(28px + var(--dsh-fr
 @keyframes luc-spin { to { transform: rotate(360deg); } }
 .luc-refresh-label { font-variant-numeric: tabular-nums; }
 
-/* Sidebar badge customization (opened from the dashboard header). */
+/* Sidebar badge settings */
 .luc-display-settings { position: relative; }
 .luc-display-trigger { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 20px; font-weight: 500; white-space: nowrap; cursor: pointer; list-style: none; user-select: none; transition: background .15s ease, border-color .15s ease; }
 .luc-display-trigger::-webkit-details-marker { display: none; }
@@ -2610,9 +2581,7 @@ html[data-platform='darwin'] .luc-header { padding-top: calc(28px + var(--dsh-fr
   .luc-legend { max-width: none; width: 100%; }
   .luc-chart-readout { white-space: normal; }
   .luc-detail { grid-template-columns: minmax(0, 1fr); gap: 18px; padding: 16px 14px 18px 18px; }
-  /* The table scrolls horizontally on narrow screens; keep an expanded detail
-     inside the viewport by pinning it to the left edge of the scrollport with
-     a readable width instead of inheriting the table's 850px width. */
+  /* Pin expanded details to the scrollport on narrow screens. */
   .luc-detail { position: sticky; left: 0; width: calc(100vw - 88px); max-width: 100%; }
   .luc-method-grid { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .luc-table-result { width: 100%; margin-left: 0; }
@@ -2628,8 +2597,6 @@ html[data-platform='darwin'] .luc-header { padding-top: calc(28px + var(--dsh-fr
   .luc-page *, .luc-page *::before, .luc-page *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
 }
 `
-
-    /* ------------------------------------------------------------------ plugin entry */
 
     function apply(ctx) {
       const t = ctx.locale.bind(NS)

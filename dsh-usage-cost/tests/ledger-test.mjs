@@ -28,7 +28,7 @@ function eq(name, actual, expected) {
 }
 const bj = (s) => Date.parse(s + '+08:00')
 
-// ------------------------------------------------------------------ pricing helpers
+// pricing helpers
 eq('peak Thu 10:00', isPeakTime(bj('2026-12-17T10:00:00')), true)
 eq('offpeak Thu 12:00', isPeakTime(bj('2026-12-17T12:00:00')), false)
 eq('peak Thu 14:00', isPeakTime(bj('2026-12-17T14:00:00')), true)
@@ -56,7 +56,7 @@ eq('saved vs miss', priced.savedNano, Math.round(1000 * (2 - 0.04) * 1000))
 eq('costNanoFor wrapper', costNanoFor('deepseek-v4.1-flash', { input: 100, read: 1000, write: 20, output: 50 }, bj('2026-12-17T10:00:00')), priced.costNano)
 eq('pro offpeak output', costNanoFor('deepseek-v4-pro', { input: 0, read: 0, write: 0, output: 1000000 }, bj('2026-12-17T20:00:00')), 13500000000)
 
-// ------------------------------------------------------------------ fold semantics
+// fold semantics
 const header = { id: 'session-test', createdAt: bj('2026-12-15T09:00:00'), cwd: 'C:\\work\\demo', origin: 'subagent', delegationDepth: 1, parentSession: 'parent', agentPreset: 'standard' }
 const ledger = createLedger(header)
 eq('header id', ledger.meta.id, 'session-test')
@@ -123,8 +123,6 @@ eq('stream fallback tokens', ledger.samples[3].tokens.totalTokens, 61)
   const firstTime = bj('2026-12-17T10:00:00')
   applyEvent(eqLedger, { type: 'assistant/message', seq: 0, time: firstTime, data: { turn: 1, step: 1, message: { source: { provider: 'p', model: 'deepseek-v4.1-flash' } }, usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000 } } })
   const firstRecord = { ...eqLedger.samples[0], tokens: { ...eqLedger.samples[0].tokens }, costByBucket: { ...eqLedger.samples[0].costByBucket } }
-  // Later restatement has the same buckets but lands off-peak; the shipped projection leaves totals
-  // unchanged and this ledger likewise does not reprice the same settlement.
   applyEvent(eqLedger, { type: 'assistant/message', seq: 1, time: bj('2026-12-17T20:00:00'), data: { turn: 1, step: 1, message: { source: { provider: 'p', model: 'deepseek-v4.1-flash' } }, usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000 } } })
   eq('equal-bucket restatement keeps one sample', eqLedger.samples.length, 1)
   eq('equal-bucket restatement keeps original timestamp', eqLedger.samples[0].time, firstTime)
@@ -151,7 +149,7 @@ eq('stream fallback tokens', ledger.samples[3].tokens.totalTokens, 61)
   eq('a valid sample after invalid ones still applies', badTime.samples.length, 1)
 }
 
-// ------------------------------------------------------------------ snapshot aggregates on synthetic ledgers
+// snapshot aggregates on synthetic ledgers
 const now = bj('2026-12-17T23:00:00')
 const ledgers = new Map()
 function addSession(id, meta, samples) {
@@ -214,7 +212,6 @@ eq('origins sum equals total', all.origins.reduce((s, o) => s + o.costNano, 0), 
 eq('session default sort highest cost first', all.sessions[0].costNano >= all.sessions[1].costNano, true)
 check('sessions carry metadata', all.sessions.every((s) => typeof s.id === 'string' && typeof s.title === 'string' && typeof s.modelKey === 'string' && typeof s.createdAt === 'number'))
 
-// Verify peak/offpeak classification in aggregate: main peak = 2M in+1M out? compute via priceUsage.
 const peakExpected = costNanoFor('deepseek-v4.1-flash', { input: 1_000_000, read: 0, write: 0, output: 1_000_000 }, bj('2026-12-17T10:00:00'))
 const offpeakExpected = costNanoFor('deepseek-v4.1-flash', { input: 1_000_000, read: 0, write: 0, output: 1_000_000 }, bj('2026-12-16T20:00:00'))
 eq('synthetic peak cost', all.stats.peakCostNano, peakExpected * 2 + costNanoFor('deepseek-v4-pro', { input: 500000, read: 0, write: 0, output: 1_000_000 }, bj('2026-12-17T10:30:00')))
@@ -239,6 +236,25 @@ eq('30d excludes Nov 1 sample', month.stats.tokens.totalTokens, 9_500_000)
 eq('30d sessions', month.stats.sessions, 3)
 eq('startsAt helper', rangeWindow('7d', now).startAt, bj('2026-12-11T00:00:00'))
 
+const todaySnap = buildSnapshot(ledgers, { now, range: 'today' })
+eq('today window start', todaySnap.range.startDate + '..' + todaySnap.range.endDate, '2026-12-17..2026-12-17')
+eq('today range id', todaySnap.range.id, 'today')
+eq('today requests', todaySnap.stats.requests, 2)
+eq('today sessions', todaySnap.stats.sessions, 2)
+eq('today tokens', todaySnap.stats.tokens.totalTokens, 3_500_000)
+eq('today turns', todaySnap.stats.turns, 2)
+eq('today active days', todaySnap.stats.activeDays, 1)
+eq('today cost', todaySnap.stats.costNano, 41_500_000_000)
+eq('today days length', todaySnap.days.length, 1)
+eq('today single day date', todaySnap.days[0].date, '2026-12-17')
+eq('today single day requests', todaySnap.days[0].requests, 2)
+eq('today single day tokens', todaySnap.days[0].tokens, todaySnap.stats.tokens.totalTokens)
+eq('today single day cost', todaySnap.days[0].costNano, todaySnap.stats.costNano)
+eq('today heat requests', todaySnap.heatmap.requests.reduce((a, b) => a + b, 0), 2)
+eq('today model sum', todaySnap.models.reduce((s, m) => s + m.costNano, 0), todaySnap.stats.costNano)
+eq('today origin sum', todaySnap.origins.reduce((s, o) => s + o.costNano, 0), todaySnap.stats.costNano)
+eq('startsAt today helper', rangeWindow('today', now).startAt, bj('2026-12-17T00:00:00'))
+
 const emptySnap = buildSnapshot(new Map(), { now, range: '30d', incomplete: true, failedSessions: 2 })
 eq('empty request count', emptySnap.stats.requests, 0)
 eq('empty sessions', emptySnap.stats.sessions, 0)
@@ -261,6 +277,12 @@ eq('failedSessions propagates', emptySnap.failedSessions, 2)
     eq(`time window ${range} days sum cost`, s.days.reduce((a, d) => a + d.costNano, 0), s.stats.costNano)
     eq(`time window ${range} heat sum tokens`, s.heatmap.tokens.reduce((a, b) => a + b, 0), s.stats.tokens.totalTokens)
   }
+  const todayTimed = buildSnapshot(new Map([['session-time-window', timed]]), { now: bj('2026-12-17T23:00:00'), range: 'today' })
+  eq('time window today excludes yesterday and future samples', todayTimed.stats.tokens.totalTokens, 2700)
+  eq('time window today requests', todayTimed.stats.requests, 1)
+  eq('time window today one day', todayTimed.days.length, 1)
+  eq('time window today days sum tokens', todayTimed.days.reduce((a, d) => a + d.tokens, 0), todayTimed.stats.tokens.totalTokens)
+  eq('time window today days sum cost', todayTimed.days.reduce((a, d) => a + d.costNano, 0), todayTimed.stats.costNano)
 }
 
 // Mixed-model sessions: membership for model-filter drilldown follows the samples that contributed,
@@ -292,7 +314,7 @@ applyHeader(inherited, { cwd: 'C:\\x' })
 applyEvent(inherited, { type: 'assistant/message', seq: 10, time: bj('2026-12-17T10:00:00'), data: { turn: 1, step: 1, usage: { inputTokens: 1, outputTokens: 1 } } })
 eq('owned event applies normally', inherited.samples.length, 1)
 
-// ------------------------------------------------------------------ real corpus invariants
+// real corpus invariants
 const root = path.join(process.env.DSH_HOME, 'sessions')
 const files = []
 function walk(dir) {
@@ -338,15 +360,18 @@ check('real active days <= days length', realAll.stats.activeDays <= realAll.day
 check('real dates are ascending', realAll.days.every((d, i) => i === 0 || realAll.days[i - 1].date < d.date))
 const realWeek = buildSnapshot(realLedgers, { now: realNow, range: '7d' })
 const realMonth = buildSnapshot(realLedgers, { now: realNow, range: '30d' })
+const realToday = buildSnapshot(realLedgers, { now: realNow, range: 'today' })
 eq('real 7d days length', realWeek.days.length, 7)
 eq('real 30d days length', realMonth.days.length, 30)
-check('real 7d cost <= 30d cost <= all cost', realWeek.stats.costNano <= realMonth.stats.costNano && realMonth.stats.costNano <= realAll.stats.costNano)
-check('real 7d requests <= 30d requests <= all', realWeek.stats.requests <= realMonth.stats.requests && realMonth.stats.requests <= realAll.stats.requests)
+eq('real today days length', realToday.days.length, realToday.stats.requests > 0 ? 1 : 0)
+check('real today cost <= 7d cost <= 30d cost <= all cost', realToday.stats.costNano <= realWeek.stats.costNano && realWeek.stats.costNano <= realMonth.stats.costNano && realMonth.stats.costNano <= realAll.stats.costNano)
+check('real today requests <= 7d requests <= 30d requests <= all', realToday.stats.requests <= realWeek.stats.requests && realWeek.stats.requests <= realMonth.stats.requests && realMonth.stats.requests <= realAll.stats.requests)
 eq('real 7d sums', realWeek.sessions.reduce((s, x) => s + x.costNano, 0), realWeek.stats.costNano)
 eq('real 30d sums', realMonth.sessions.reduce((s, x) => s + x.costNano, 0), realMonth.stats.costNano)
+eq('real today sums', realToday.sessions.reduce((s, x) => s + x.costNano, 0), realToday.stats.costNano)
 
 console.log(`synthetic + real ledger checks: ${checks - failures}/${checks} passed`)
 console.log(`real corpus: ${realAll.scannedSessions} logs, ${realAll.stats.sessions} with usage, ${realAll.stats.requests} calls, ${realAll.stats.tokens.totalTokens} tokens, CNY ${(realAll.stats.costNano / 1e9).toFixed(2)}, saved CNY ${(realAll.stats.savedNano / 1e9).toFixed(2)}`)
-console.log(`range cost CNY: 7d ${(realWeek.stats.costNano / 1e9).toFixed(2)}, 30d ${(realMonth.stats.costNano / 1e9).toFixed(2)}, all ${(realAll.stats.costNano / 1e9).toFixed(2)}`)
+console.log(`range cost CNY: today ${(realToday.stats.costNano / 1e9).toFixed(2)}, 7d ${(realWeek.stats.costNano / 1e9).toFixed(2)}, 30d ${(realMonth.stats.costNano / 1e9).toFixed(2)}, all ${(realAll.stats.costNano / 1e9).toFixed(2)}`)
 if (failures > 0) { console.log('FAILURES', failures); process.exit(1) }
 console.log('LEDGER TESTS PASSED')

@@ -1,44 +1,20 @@
-/**
- * Pure usage-and-cost ledger for local DeepSeek Harness sessions.
- *
- * Folds provider-reported TokenUsage with the same replace-per-(turn, step)
- * semantics as the shipped `tokenUsage` projection, prices every sample with
- * DeepSeek's public list prices (CNY per million tokens), and derives the
- * range-scoped aggregates consumed by the usage dashboard. No I/O.
- */
+/** Pure ledger: folds session usage, applies DeepSeek prices, and aggregates snapshots. */
 
-/** Currency reported by snapshots. */
 export const CURRENCY = 'CNY'
-
-/** Currency symbol reported by snapshots. */
 export const SYMBOL = '¥'
-
-/** Timezone used for calendar days, weekdays, and peak/off-peak pricing. */
 export const TIMEZONE = 'Asia/Shanghai'
-
-/** Ranges accepted by `buildSnapshot` and the snapshot endpoint. */
-export const RANGE_IDS = ['all', '30d', '7d']
-
-/** Date the built-in price table was checked against the official pricing page. */
+export const RANGE_IDS = ['all', '30d', '7d', 'today']
 export const PRICING_CHECKED_AT = '2026-12-17'
-
-/** Official pricing reference shown in the dashboard's methodology panel. */
 export const PRICING_SOURCE_URL = 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing'
 
-/**
- * DeepSeek public list prices, CNY per million tokens: [off-peak, peak].
- * Verified 2026-12-17. DeepSeek has no separate cache-write fee; cache writes
- * are conservatively priced at the cache-miss input rate for other routes.
- */
+// CNY per million tokens: [off-peak, peak], checked 2026-12-17. Routes without
+// a separate cache-write price are billed at the cache-miss input rate.
 export const PRICING = {
   flash: { hit: [0.02, 0.04], miss: [1, 2], write: [1, 2], out: [4, 8] },
   pro: { hit: [0.15, 0.3], miss: [4.5, 9], write: [4.5, 9], out: [13.5, 27] },
 }
 
-/**
- * 2026 Chinese statutory holidays: all day off-peak under DeepSeek's pricing
- * footnote. Later years are not listed; weekday/weekend rules still apply.
- */
+// Chinese statutory holidays in 2026 are off-peak all day; other years fall back to weekdays.
 const HOLIDAYS_2026 = new Set([
   '2026-01-01', '2026-01-02', '2026-01-03',
   '2026-02-15', '2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19',
@@ -55,25 +31,12 @@ const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000
 const DAY_MS = 24 * 60 * 60 * 1000
 const MAX_DATE_MS = 8.64e15 - BEIJING_OFFSET_MS
 
-/**
- * Whether an event timestamp is a real JavaScript Date instant. Usage samples
- * without a valid time cannot be placed on the daily/heatmap axes or priced
- * by a time window, so they are skipped instead of silently shown on one axis.
- * @param {unknown} value
- * @returns {boolean}
- */
+/** Real Date instants only; untimed usage is skipped rather than forced onto a day. */
 export function validTime(value) {
   return typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= MAX_DATE_MS
 }
 
-/**
- * Pick DeepSeek's price family for a model name. A DeepSeek model containing a
- * standalone `pro` token uses the Pro table; Flash, older DeepSeek names, and
- * unknown/non-DeepSeek routes fall back to Flash. (For example, a foreign
- * "thing-pro" model must not silently borrow DeepSeek Pro prices.)
- * @param {string | null | undefined} model - route model name.
- * @returns {'flash' | 'pro'}
- */
+/** DeepSeek models with a standalone `pro` token use Pro prices; everything else uses Flash. */
 export function pricingFamily(model) {
   const name = String(model ?? '').toLowerCase()
   if (/(^|[^a-z])deepseek([^a-z]|$)/.test(name)
@@ -81,13 +44,7 @@ export function pricingFamily(model) {
   return 'flash'
 }
 
-/**
- * Whether an instant falls in DeepSeek's Beijing-time peak window:
- * Monday-Friday (excluding listed Chinese statutory holidays) 09:00-12:00
- * and 14:00-18:00. Weekends and all other hours are off-peak.
- * @param {number} timeMs - epoch milliseconds.
- * @returns {boolean}
- */
+/** Beijing peak: Mon–Fri 09:00–12:00 and 14:00–18:00, excluding listed holidays. */
 export function isPeakTime(timeMs) {
   const ms = Number(timeMs)
   if (!Number.isFinite(ms)) return false
@@ -106,17 +63,7 @@ function count(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
 }
 
-/**
- * Price one usage sample in nano-CNY (1e-9 CNY). Since prices are CNY per
- * million tokens, tokens * price * 1000 yields exact nano-CNY units.
- *
- * Besides the total, returns the cost of each token bucket, the estimated
- * amount saved by cache hits versus paying the cache-miss input rate for the
- * same tokens, and whether the sample fell in a peak window.
- * @param {string | null | undefined} model - route model name.
- * @param {{ input: number, read: number, write: number, output: number }} buckets
- * @param {number} timeMs - event time, choosing peak or off-peak rates.
- */
+/** Price one usage sample in nano-CNY (tokens × CNY/M × 1000), with per-bucket cost and cache savings. */
 export function priceUsage(model, buckets, timeMs) {
   const price = PRICING[pricingFamily(model)]
   const peak = isPeakTime(timeMs)
@@ -137,18 +84,11 @@ export function priceUsage(model, buckets, timeMs) {
   }
 }
 
-/**
- * Total estimated cost of one usage sample in nano-CNY.
- * @param {string | null | undefined} model
- * @param {{ input: number, read: number, write: number, output: number }} buckets
- * @param {number} timeMs
- * @returns {number}
- */
+/** Estimated cost of one usage sample in nano-CNY. */
 export function costNanoFor(model, buckets, timeMs) {
   return priceUsage(model, buckets, timeMs).costNano
 }
 
-/** @returns {{ uncachedInputTokens: number, cacheReadTokens: number, cacheWriteTokens: number, outputTokens: number, reasoningTokens: number, totalTokens: number }} */
 export function emptyTokens() {
   return {
     uncachedInputTokens: 0,
@@ -170,10 +110,7 @@ function addTokens(target, source) {
   return target
 }
 
-/**
- * Create an empty per-session ledger.
- * @param {object | null} [header] - optional durable SessionHeader.
- */
+/** Create a per-session ledger, optionally seeded from a SessionHeader. */
 export function createLedger(header) {
   const ledger = {
     meta: {
@@ -197,11 +134,7 @@ export function createLedger(header) {
   return ledger
 }
 
-/**
- * Merge durable session metadata from a SessionHeader into a ledger.
- * @param {ReturnType<typeof createLedger>} ledger
- * @param {any} header
- */
+/** Merge title, cwd, origin, timestamps and route metadata from a SessionHeader. */
 export function applyHeader(ledger, header) {
   if (!ledger || !header || typeof header !== 'object') return ledger
   const meta = ledger.meta
@@ -234,14 +167,8 @@ function setModel(ledger, provider, model) {
 }
 
 /**
- * Fold one durable session event into a ledger. Returns the same ledger for
- * inspection convenience; ignored or malformed events leave it unchanged.
- *
- * Usage samples are stored individually (not only as running totals) so the
- * snapshot builder can slice them by range and build daily, hourly, model,
- * workspace, and per-session views without another log read.
- * @param {ReturnType<typeof createLedger>} ledger - mutable per-session ledger.
- * @param {any} event - durable SessionEvent.
+ * Fold one durable session event into a ledger. Samples are kept individually
+ * so snapshot ranges can slice them without rereading session logs.
  */
 export function applyEvent(ledger, event) {
   if (!ledger || !event || typeof event.type !== 'string') return ledger
@@ -304,15 +231,13 @@ export function applyEvent(ledger, event) {
     ? ledger.last
     : null
   const previousRecord = previous ? ledger.samples[previous.sampleIndex] : null
-  // Match the shipped tokenUsage projection: an equal-bucket restatement of
-  // the same (turn, step) keeps the first settled sample (and its timestamp,
-  // route and cost) instead of repricing it at a later event.
+  // Match the shipped tokenUsage projection: an equal-bucket restatement of the
+  // same (turn, step) keeps the first settled sample, timestamp, route and cost.
   if (previousRecord && previousRecord.tokens.uncachedInputTokens === input
     && previousRecord.tokens.cacheReadTokens === read
     && previousRecord.tokens.cacheWriteTokens === write
     && previousRecord.tokens.outputTokens === output) {
-    // Billing stays exactly as first settled. The provider's reasoning subset
-    // is display-only and may be corrected in a restatement, so refresh it.
+    // Only the display-only reasoning count may be corrected later.
     if (reasoning !== previousRecord.tokens.reasoningTokens) {
       ledger.samples[previous.sampleIndex] = {
         ...previousRecord,
@@ -359,13 +284,7 @@ export function applyEvent(ledger, event) {
   return ledger
 }
 
-/**
- * Fold only metadata from an event. The Host uses this on a forked session's
- * inherited prefix: inherited titles, request headers and model selections are
- * still real session context, while inherited usage must not be billed again.
- * @param {ReturnType<typeof createLedger>} ledger
- * @param {any} event
- */
+/** Metadata-only fold for inherited prefixes: keep context, skip parent usage. */
 export function applyMetadataEvent(ledger, event) {
   if (!ledger || !event || typeof event.type !== 'string') return ledger
   if (typeof event.seq === 'number' && event.seq > ledger.maxSeq) ledger.maxSeq = event.seq
@@ -385,34 +304,26 @@ export function applyMetadataEvent(ledger, event) {
   return ledger
 }
 
-/* ---------------------------------------------------------------------------
- * Calendar helpers (fixed UTC+8: Asia/Shanghai has no daylight-saving time).
- * ------------------------------------------------------------------------- */
-
-/** Beijing calendar date `YYYY-MM-DD` for an epoch-millisecond instant. */
+// Beijing calendar helpers (fixed UTC+8, no DST).
 export function beijingDate(timeMs) {
   const ms = Number(timeMs)
   if (!validTime(ms)) return null
   return new Date(ms + BEIJING_OFFSET_MS).toISOString().slice(0, 10)
 }
 
-/** Parse a Beijing calendar date to the epoch milliseconds of its 00:00. */
 export function beijingDayStart(date) {
   return Date.parse(`${date}T00:00:00+08:00`)
 }
 
-/** Shift a `YYYY-MM-DD` date by whole days without involving the host timezone. */
 export function shiftDate(date, days) {
   const [year, month, day] = date.split('-').map(Number)
   return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10)
 }
 
-/** Inclusive list of `YYYY-MM-DD` dates from start through end. */
 export function listDates(startDate, endDate) {
   const out = []
   if (!startDate || !endDate || startDate > endDate) return out
   let cursor = startDate
-  // Hard guard against malformed dates; ordinary sessions span a few years at most.
   for (let i = 0; i < 36600 && cursor <= endDate; i++) {
     out.push(cursor)
     cursor = shiftDate(cursor, 1)
@@ -420,17 +331,11 @@ export function listDates(startDate, endDate) {
   return out
 }
 
-/**
- * Resolve a range id to its trailing window. `7d` and `30d` include today and
- * the previous 6/29 Beijing calendar days, starting at 00:00 Beijing time.
- * @param {'all' | '30d' | '7d'} range
- * @param {number} [now]
- * @returns {{ range: string, startDate: string | null, endDate: string, startAt: number | null, endAt: number }}
- */
+/** Resolve a range id to its Beijing-date window; `today` is the current calendar day. */
 export function rangeWindow(range, now = Date.now()) {
   const at = validTime(now) ? now : Date.now()
   const endDate = beijingDate(at)
-  const days = range === '7d' ? 7 : range === '30d' ? 30 : null
+  const days = range === 'today' ? 1 : range === '7d' ? 7 : range === '30d' ? 30 : null
   if (days === null) {
     return { range: 'all', startDate: null, endDate, startAt: null, endAt: at }
   }
@@ -503,13 +408,7 @@ function workspaceName(cwd) {
   return parts.length > 0 ? parts[parts.length - 1] : String(cwd)
 }
 
-/**
- * Build the JSON snapshot consumed by the dashboard, sidebar indicator and
- * composer readout. All aggregates, including `sessions`, `models`,
- * `workspaces`, `origins`, `days`, and `heatmap`, respect the selected range.
- * @param {Map<string, ReturnType<typeof createLedger>>} ledgers - by session id.
- * @param {{ range?: string, now?: number, incomplete?: boolean, failedSessions?: number }} [options]
- */
+/** Build the range-scoped snapshot consumed by the dashboard and sidebar badge. */
 export function buildSnapshot(ledgers, options = {}) {
   const now = validTime(options.now) ? options.now : Date.now()
   const range = RANGE_IDS.includes(options.range) ? options.range : 'all'
@@ -538,8 +437,7 @@ export function buildSnapshot(ledgers, options = {}) {
     const meta = ledger.meta || {}
 
     for (const sample of ledger.samples) {
-      // Only date-valid samples in the closed window [startAt, now] count.
-      // This keeps stats, days and heatmap sums consistent for every range.
+      // Closed window [startAt, now]; invalid timestamps never enter totals or days.
       if (!validTime(sample.time) || sample.time > now) continue
       if (startAt !== null && sample.time < startAt) continue
       accumulate(sessionCounter, sample)
@@ -620,8 +518,7 @@ export function buildSnapshot(ledgers, options = {}) {
 
     if (sessionCounter.requests === 0) continue
     const turns = sessionTurns.size
-    // Session membership in models must come from the samples that actually
-    // contributed usage, not from a trailing model selection or last request.
+    // A session belongs to a model only if that model contributed usage.
     const usedModels = [...sessionModelMap.values()]
       .sort((a, b) => (b.costNano - a.costNano) || (b.totalTokens - a.totalTokens))
       .map((entry) => ({
@@ -731,7 +628,7 @@ export function buildSnapshot(ledgers, options = {}) {
     origins,
     days,
     heatmap: {
-      // 7 weekdays (Monday first) x 24 Beijing hours; index = weekday * 24 + hour.
+      // Monday-first weekday × Beijing hour.
       costNano: heatCostNano,
       tokens: heatTokens,
       requests: heatRequests,
