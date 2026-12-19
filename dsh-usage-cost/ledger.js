@@ -1,18 +1,10 @@
-/** Pure ledger: folds session usage, applies DeepSeek prices, and aggregates snapshots. */
+/** Pure ledger: folds session usage, prices samples with an official price book, and aggregates snapshots. */
+import { pricingView, resolveModelPrice } from './pricing.js'
 
 export const CURRENCY = 'CNY'
 export const SYMBOL = '¥'
 export const TIMEZONE = 'Asia/Shanghai'
 export const RANGE_IDS = ['all', '30d', '7d', 'today']
-export const PRICING_CHECKED_AT = '2026-12-17'
-export const PRICING_SOURCE_URL = 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing'
-
-// CNY per million tokens: [off-peak, peak], checked 2026-12-17. Routes without
-// a separate cache-write price are billed at the cache-miss input rate.
-export const PRICING = {
-  flash: { hit: [0.02, 0.04], miss: [1, 2], write: [1, 2], out: [4, 8] },
-  pro: { hit: [0.15, 0.3], miss: [4.5, 9], write: [4.5, 9], out: [13.5, 27] },
-}
 
 // Chinese statutory holidays in 2026 are off-peak all day; other years fall back to weekdays.
 const HOLIDAYS_2026 = new Set([
@@ -36,14 +28,6 @@ export function validTime(value) {
   return typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= MAX_DATE_MS
 }
 
-/** DeepSeek models with a standalone `pro` token use Pro prices; everything else uses Flash. */
-export function pricingFamily(model) {
-  const name = String(model ?? '').toLowerCase()
-  if (/(^|[^a-z])deepseek([^a-z]|$)/.test(name)
-    && /(^|[^a-z])pro([^a-z]|$)/.test(name)) return 'pro'
-  return 'flash'
-}
-
 /** Beijing peak: Mon–Fri 09:00–12:00 and 14:00–18:00, excluding listed holidays. */
 export function isPeakTime(timeMs) {
   const ms = Number(timeMs)
@@ -63,11 +47,21 @@ function count(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
 }
 
-/** Price one usage sample in nano-CNY (tokens × CNY/M × 1000), with per-bucket cost and cache savings. */
-export function priceUsage(model, buckets, timeMs) {
-  const price = PRICING[pricingFamily(model)]
+/**
+ * Price one sample in nano-CNY using the model's exact entry in the official book.
+ * Unknown models are returned as unpriced instead of borrowing another model's rates.
+ */
+export function priceUsage(model, buckets, timeMs, priceBook) {
+  const entry = resolveModelPrice(priceBook, model)
   const peak = isPeakTime(timeMs)
   const index = peak ? 1 : 0
+  if (!entry) {
+    return {
+      costNano: 0, inputNano: 0, cacheReadNano: 0, cacheWriteNano: 0, outputNano: 0,
+      savedNano: 0, peak, priced: false, pricingModel: null, pricingVersion: null,
+    }
+  }
+  const price = entry.rates
   const inputNano = Math.round(buckets.input * price.miss[index] * 1000)
   const cacheReadNano = Math.round(buckets.read * price.hit[index] * 1000)
   const cacheWriteNano = Math.round(buckets.write * price.write[index] * 1000)
@@ -81,12 +75,15 @@ export function priceUsage(model, buckets, timeMs) {
     outputNano,
     savedNano,
     peak,
+    priced: true,
+    pricingModel: entry.id,
+    pricingVersion: entry.version,
   }
 }
 
-/** Estimated cost of one usage sample in nano-CNY. */
-export function costNanoFor(model, buckets, timeMs) {
-  return priceUsage(model, buckets, timeMs).costNano
+/** Estimated cost of one usage sample in nano-CNY (0 when the model is unpriced). */
+export function costNanoFor(model, buckets, timeMs, priceBook) {
+  return priceUsage(model, buckets, timeMs, priceBook).costNano
 }
 
 export function emptyTokens() {
@@ -110,8 +107,8 @@ function addTokens(target, source) {
   return target
 }
 
-/** Create a per-session ledger, optionally seeded from a SessionHeader. */
-export function createLedger(header) {
+/** Create a per-session ledger with an optional SessionHeader and official price book. */
+export function createLedger(header, priceBook = null) {
   const ledger = {
     meta: {
       id: null,
@@ -128,6 +125,7 @@ export function createLedger(header) {
     last: null,
     provider: null,
     model: null,
+    priceBook,
     maxSeq: -1,
   }
   if (header) applyHeader(ledger, header)
@@ -247,7 +245,7 @@ export function applyEvent(ledger, event) {
     return ledger
   }
 
-  const cost = priceUsage(ledger.model, buckets, event.time)
+  const cost = priceUsage(ledger.model, buckets, event.time, ledger.priceBook)
   const tokens = emptyTokens()
   tokens.uncachedInputTokens = input
   tokens.cacheReadTokens = read
@@ -272,6 +270,9 @@ export function applyEvent(ledger, event) {
     },
     savedNano: cost.savedNano,
     peak: cost.peak,
+    priced: cost.priced,
+    pricingModel: cost.pricingModel,
+    pricingVersion: cost.pricingVersion,
   }
   if (previous) {
     ledger.samples[previous.sampleIndex] = record
@@ -354,6 +355,8 @@ function emptyCounter() {
     peakRequests: 0,
     offPeakRequests: 0,
     requests: 0,
+    unpricedRequests: 0,
+    unpricedTokens: 0,
     firstAt: null,
     lastAt: null,
   }
@@ -375,6 +378,10 @@ function accumulate(counter, sample) {
     counter.offPeakRequests += 1
   }
   counter.requests += 1
+  if (!sample.priced) {
+    counter.unpricedRequests += 1
+    counter.unpricedTokens += sample.tokens.totalTokens
+  }
   if (sample.time !== null) {
     if (counter.firstAt === null || sample.time < counter.firstAt) counter.firstAt = sample.time
     if (counter.lastAt === null || sample.time > counter.lastAt) counter.lastAt = sample.time
@@ -393,6 +400,8 @@ function copyCounter(counter) {
     peakRequests: counter.peakRequests,
     offPeakRequests: counter.offPeakRequests,
     requests: counter.requests,
+    unpricedRequests: counter.unpricedRequests,
+    unpricedTokens: counter.unpricedTokens,
     firstAt: counter.firstAt,
     lastAt: counter.lastAt,
   }
@@ -460,7 +469,8 @@ export function buildSnapshot(ledgers, options = {}) {
           key: mKey,
           provider: sample.provider,
           model: sample.model,
-          family: pricingFamily(sample.model),
+          pricingModel: sample.pricingModel || null,
+          pricingVersion: sample.pricingVersion || null,
           ...emptyCounter(),
           sessionIds: new Set(),
         }
@@ -470,7 +480,11 @@ export function buildSnapshot(ledgers, options = {}) {
       m.sessionIds.add(id)
       let used = sessionModelMap.get(mKey)
       if (!used) {
-        used = { key: mKey, provider: sample.provider, model: sample.model, costNano: 0, totalTokens: 0 }
+        used = {
+          key: mKey, provider: sample.provider, model: sample.model,
+          pricingModel: sample.pricingModel || null, pricingVersion: sample.pricingVersion || null,
+          costNano: 0, totalTokens: 0,
+        }
         sessionModelMap.set(mKey, used)
       }
       used.costNano += sample.costNano
@@ -497,13 +511,20 @@ export function buildSnapshot(ledgers, options = {}) {
       if (date !== null) {
         let day = dayMap.get(date)
         if (!day) {
-          day = { date, costNano: 0, tokens: 0, requests: 0, savedNano: 0, sessionIds: new Set() }
+          day = {
+            date, costNano: 0, tokens: 0, requests: 0, savedNano: 0,
+            unpricedRequests: 0, unpricedTokens: 0, sessionIds: new Set(),
+          }
           dayMap.set(date, day)
         }
         day.costNano += sample.costNano
         day.tokens += sample.tokens.totalTokens
         day.requests += 1
         day.savedNano += sample.savedNano
+        if (!sample.priced) {
+          day.unpricedRequests += 1
+          day.unpricedTokens += sample.tokens.totalTokens
+        }
         day.sessionIds.add(id)
 
         const local = new Date(sample.time + BEIJING_OFFSET_MS)
@@ -525,7 +546,8 @@ export function buildSnapshot(ledgers, options = {}) {
         key: entry.key,
         provider: entry.provider,
         model: entry.model,
-        family: pricingFamily(entry.model),
+        pricingModel: entry.pricingModel,
+        pricingVersion: entry.pricingVersion,
         costNano: entry.costNano,
         totalTokens: entry.totalTokens,
       }))
@@ -547,7 +569,8 @@ export function buildSnapshot(ledgers, options = {}) {
       modelKeys: usedModels.map((entry) => entry.key),
       models: usedModels,
       mixedModels: usedModels.length > 1,
-      family: pricingFamily(model),
+      pricingModel: primaryModel ? primaryModel.pricingModel : null,
+      pricingVersion: primaryModel ? primaryModel.pricingVersion : null,
       inheritedExcluded: meta.inheritedExcluded === true,
       activeDays: sessionDates.size,
       turns,
@@ -561,7 +584,8 @@ export function buildSnapshot(ledgers, options = {}) {
     key: entry.key,
     provider: entry.provider,
     model: entry.model,
-    family: entry.family,
+    pricingModel: entry.pricingModel,
+    pricingVersion: entry.pricingVersion,
     sessions: entry.sessionIds.size,
     ...copyCounter(entry),
   })).sort((a, b) => (b.costNano - a.costNano) || (b.tokens.totalTokens - a.tokens.totalTokens))
@@ -594,6 +618,8 @@ export function buildSnapshot(ledgers, options = {}) {
         tokens: day ? day.tokens : 0,
         requests: day ? day.requests : 0,
         savedNano: day ? day.savedNano : 0,
+        unpricedRequests: day ? day.unpricedRequests : 0,
+        unpricedTokens: day ? day.unpricedTokens : 0,
         sessions: day ? day.sessionIds.size : 0,
       })
     }
@@ -601,7 +627,7 @@ export function buildSnapshot(ledgers, options = {}) {
 
   return {
     ok: true,
-    snapshotVersion: 2,
+    snapshotVersion: 3,
     generatedAt: now,
     range: {
       id: range,
@@ -634,16 +660,6 @@ export function buildSnapshot(ledgers, options = {}) {
       requests: heatRequests,
     },
     sessions,
-    pricing: {
-      currency: CURRENCY,
-      symbol: SYMBOL,
-      unit: 'CNY per 1M tokens',
-      checkedAt: PRICING_CHECKED_AT,
-      timezone: TIMEZONE,
-      holidayYears: [2026],
-      source: 'DeepSeek API Docs — Models & pricing',
-      sourceUrl: PRICING_SOURCE_URL,
-      rates: PRICING,
-    },
+    pricing: options.pricing || pricingView(null),
   }
 }

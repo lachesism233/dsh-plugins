@@ -7,6 +7,7 @@ import {
   buildSnapshot,
   createLedger,
 } from './ledger.js'
+import { createPricingService, pricingView } from './pricing.js'
 
 export const inject = ['webServer', 'sessionQuery']
 
@@ -17,8 +18,10 @@ function messageOf(error) {
   return error && error.message ? error.message : String(error)
 }
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
+  const pricing = config && config.pricing ? config.pricing : createPricingService()
   let ledgers = new Map()
+  let ledgerPriceBook = null
   // Events seen during a scan, replayed after the ledger swap.
   let scanBuffer = []
   let ready = false
@@ -27,11 +30,11 @@ export function apply(ctx) {
   let rebuildingPromise = null
 
   // Inherited history supplies metadata only; its usage already belongs to the parent.
-  async function readLedger(record) {
+  async function readLedger(record, priceBook) {
     const id = record && record.header && record.header.id
     const snapshot = await ctx.sessionQuery.readSession(id)
     const header = (snapshot && snapshot.session) || (record && record.header)
-    const ledger = createLedger(header)
+    const ledger = createLedger(header, priceBook)
     if (header && typeof header.id === 'string' && !ledger.meta.id) ledger.meta.id = header.id
     if (!ledger.meta.id && typeof id === 'string') ledger.meta.id = id
     const inherited = snapshot && Number.isSafeInteger(snapshot.inheritedEventCount)
@@ -51,11 +54,11 @@ export function apply(ctx) {
     return ledger
   }
 
-  function applyLive(id, header, event) {
+  function applyLive(id, header, event, priceBook = pricing.getState().book || null) {
     if (!id || !event) return
     let ledger = ledgers.get(id)
     if (!ledger) {
-      ledger = createLedger(header || { id })
+      ledger = createLedger(header || { id }, priceBook)
       if (!ledger.meta.id) ledger.meta.id = id
       ledgers.set(id, ledger)
     } else if (header) {
@@ -72,8 +75,8 @@ export function apply(ctx) {
    */
   function startRebuild() {
     if (rebuildingPromise) return rebuildingPromise
+    const priceBook = pricing.getState().book || null
     const promise = (async () => {
-      scanBuffer = []
       let records = []
       let listOk = true
       try {
@@ -83,7 +86,7 @@ export function apply(ctx) {
         scanFailed = true
         console.warn(`[local-usage-cost] session list failed: ${messageOf(error)}`)
       }
-      if (!listOk) return
+      if (!listOk) return false
 
       const previous = ledgers
       const next = new Map()
@@ -92,7 +95,7 @@ export function apply(ctx) {
         const id = record && record.header && record.header.id
         if (!id || next.has(id)) continue
         try {
-          next.set(id, await readLedger(record))
+          next.set(id, await readLedger(record, priceBook))
         } catch (error) {
           failures += 1
           // Keep the last readable view when a refresh read fails.
@@ -102,23 +105,45 @@ export function apply(ctx) {
         }
       }
       ledgers = next
+      ledgerPriceBook = priceBook
       failedSessions = failures
       scanFailed = false
+      return true
     })().finally(() => {
       ready = true
       const pending = scanBuffer
       scanBuffer = []
-      for (const [id, header, event] of pending) applyLive(id, header, event)
+      for (const [id, header, event] of pending) applyLive(id, header, event, ledgerPriceBook || priceBook)
       rebuildingPromise = null
     })
     rebuildingPromise = promise
     return promise
   }
 
-  function ensureReady() {
-    if (rebuildingPromise) return rebuildingPromise
-    if (!ready) return startRebuild()
-    return Promise.resolve()
+  async function ensureLedgers() {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (rebuildingPromise) {
+        await rebuildingPromise
+        continue
+      }
+      const current = pricing.getState().book || null
+      if (!ready || ledgerPriceBook !== current) {
+        const ok = await startRebuild()
+        if (!ok) return
+        continue
+      }
+      return
+    }
+  }
+
+  async function prepare({ forcePrice = false, rescan = false } = {}) {
+    try {
+      await pricing.ensureFresh({ force: forcePrice })
+    } catch (error) {
+      console.warn(`[local-usage-cost] pricing unavailable: ${messageOf(error)}`)
+    }
+    if (rescan) await startRebuild()
+    await ensureLedgers()
   }
 
   // Register before the first scan so nothing slips between the swap and the next event.
@@ -142,6 +167,7 @@ export function apply(ctx) {
       now: Date.now(),
       incomplete: incompleteNow(),
       failedSessions: failedSessions + (scanFailed ? 1 : 0),
+      pricing: pricingView(pricing.getState(), Date.now()),
     })
   }
 
@@ -177,8 +203,8 @@ export function apply(ctx) {
         return
       }
       const refresh = url.searchParams.get('refresh')
-      if (refresh === '1' || refresh === 'true') await startRebuild()
-      else await ensureReady()
+      const force = refresh === '1' || refresh === 'true'
+      await prepare({ forcePrice: force, rescan: force })
       const body = JSON.stringify(snapshot({ range }))
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -198,6 +224,7 @@ export function apply(ctx) {
     () => ctx.webServer.register({ kind: 'exact', path: SNAPSHOT_ROUTE, handler: handle }),
     'local-usage-cost: snapshot route',
   )
+  ctx.effect(() => () => pricing.dispose?.(), 'local-usage-cost: pricing')
 
-  void ensureReady()
+  void prepare()
 }

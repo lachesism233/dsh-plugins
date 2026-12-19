@@ -5,7 +5,8 @@ import zlib from 'node:zlib'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
-import { applyEvent, buildSnapshot, createLedger } from '../ledger.js'
+import { applyEvent, buildSnapshot, costNanoFor, createLedger } from '../ledger.js'
+import { PRICE_TTL_MS, parseDeepSeekPricingMarkdown, pricingView } from '../pricing.js'
 
 const require = createRequire(import.meta.url)
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://127.0.0.1:51790/', pretendToBeVisual: true })
@@ -33,6 +34,10 @@ function eq(name, actual, expected) {
 }
 
 // input data
+const now = Date.now()
+const pricingFixture = fs.readFileSync(new URL('./fixtures/deepseek-pricing.md', import.meta.url), 'utf8')
+const priceBook = parseDeepSeekPricingMarkdown(pricingFixture, { fetchedAt: now })
+const pricingMeta = pricingView({ book: priceBook, status: 'fresh', error: null, errorAt: null }, now)
 const rootDir = path.join(process.env.DSH_HOME, 'sessions')
 const files = []
 function walk(dir) {
@@ -51,16 +56,15 @@ for (const file of files) {
   for (const line of text.split('\n')) if (line) { try { events.push(JSON.parse(line)) } catch {} }
   const header = events.find((e) => e.type === 'session')
   const id = header?.id || path.basename(path.dirname(file))
-  const ledger = createLedger(header)
+  const ledger = createLedger(header, priceBook)
   for (const ev of events) if (ev.type !== 'session') applyEvent(ledger, ev)
   ledgers.set(id, ledger)
 }
-const now = Date.now()
 const snaps = {
-  all: buildSnapshot(ledgers, { now, range: 'all' }),
-  today: buildSnapshot(ledgers, { now, range: 'today' }),
-  '7d': buildSnapshot(ledgers, { now, range: '7d' }),
-  '30d': buildSnapshot(ledgers, { now, range: '30d' }),
+  all: buildSnapshot(ledgers, { now, range: 'all', pricing: pricingMeta }),
+  today: buildSnapshot(ledgers, { now, range: 'today', pricing: pricingMeta }),
+  '7d': buildSnapshot(ledgers, { now, range: '7d', pricing: pricingMeta }),
+  '30d': buildSnapshot(ledgers, { now, range: '30d', pricing: pricingMeta }),
 }
 check('test corpus has usage', snaps.all.stats.requests > 0 && snaps.all.sessions.length > 0)
 
@@ -109,7 +113,8 @@ let spec
 dom.window.__ModuleLoader__ = { load(value) { spec = value } }
 const here = path.dirname(fileURLToPath(import.meta.url))
 const clientCode = fs.readFileSync(path.join(here, '..', 'client.js'), 'utf8')
-const clientCss = clientCode.slice(clientCode.indexOf('const CSS = `') + 'const CSS = `'.length, clientCode.indexOf('\n`\n\n    /* ------------------------------------------------------------------ plugin entry */'))
+const cssStart = clientCode.indexOf('const CSS = `') + 'const CSS = `'.length
+const clientCss = clientCode.slice(cssStart, clientCode.indexOf('\n`\n', cssStart))
 dom.window.eval(clientCode)
 eq('module id', spec.id, '@local/dsh-usage-cost')
 check('factory is a function', typeof spec.factory === 'function')
@@ -397,13 +402,15 @@ const all = snaps.all
   eq('table default order is cost desc', firstTitle, all.sessions[0].title)
   check('table shows origin badge for subagent rows', all.sessions.some((s) => s.origin === 'subagent') ? textOf(root.querySelector('.luc-table')).includes('子代理') : true)
   check('methodology is collapsed initially', root.querySelector('details.luc-method').open === false)
-  check('methodology summary present', textOf(root.querySelector('.luc-method-summary')).includes('数据口径、内置牌价与已知限制'))
+  check('methodology summary present', textOf(root.querySelector('.luc-method-summary')).includes('数据口径、官方牌价与已知限制'))
   await click(app, root.querySelector('.luc-method-summary'))
   check('methodology opens on click', root.querySelector('details.luc-method').open === true)
   const methodText = textOf(root.querySelector('details.luc-method'))
   check('methodology covers sources, tokens, cost, limits', methodText.includes('数据从哪来') && methodText.includes('Token 怎么算') && methodText.includes('费用怎么算') && methodText.includes('已知限制'))
-  check('methodology price table has Flash and Pro rows', root.querySelectorAll('.luc-price-table tbody tr').length === 2 && methodText.includes('0.02 / 0.04') && methodText.includes('0.15 / 0.3'))
-  check('methodology notes local-only computation', methodText.includes('不发送遥测'))
+  check('methodology price table lists exact official models and rates', root.querySelectorAll('.luc-price-table tbody tr').length === 2 && methodText.includes('deepseek-flash') && methodText.includes('DeepSeek-V4.1-Flash-1214') && methodText.includes('deepseek-v4-pro') && methodText.includes('DeepSeek-V4-Pro-0813') && methodText.includes('0.02 / 0.04') && methodText.includes('0.15 / 0.3'))
+  check('methodology shows rate fetch/expiry times and cache TTL', textOf(root.querySelector('.luc-method-foot')).includes('抓取于') && textOf(root.querySelector('.luc-method-foot')).includes('缓存至') && textOf(root.querySelector('.luc-method-foot')).includes('有效期 6 小时'))
+  check('methodology explains exact model matching and unpriced behavior', methodText.includes('按模型名精确匹配') && methodText.includes('不套用其他模型价格'))
+  check('methodology notes local-only computation apart from official rates', methodText.includes('不发送遥测') && methodText.includes('除抓取 DeepSeek 官方牌价外'))
   eq('all locale keys resolved on initial dashboard', app.missing.size, 0)
   eq('no React console errors on initial dashboard', consoleErrors.length, 0)
 
@@ -705,7 +712,7 @@ const all = snaps.all
   eq('preferences persisted range 30d', stored().range, '30d')
   await click(app, valueButton('显示指标', '费用'))
   eq('30d cost badge shows range + estimated cost', costEl().textContent, '近30天 · ' + yuan(thirty.costNano))
-  check('30d cost badge title gives estimated cost and caveat', costEl().title.includes('估算费用：' + yuan(thirty.costNano)) && costEl().title.includes('按 DeepSeek 公开牌价估算，不是实际账单'), costEl().title)
+  check('30d cost badge title gives estimated cost and caveat', costEl().title.includes('估算费用：' + yuan(thirty.costNano)) && costEl().title.includes('按 DeepSeek 官方牌价估算，不是实际账单'), costEl().title)
 
   await click(app, valueButton('统计范围', '自定义'))
   const allSummary = sumDays(all.range.startDate, endDate)
@@ -823,6 +830,143 @@ const all = snaps.all
 }
 
 
+// 6. official pricing states, unpriced models, and stale/error notices
+{
+  function scenarioSnap({ includeKnown = true, includeUnknown = true, override = null } = {}) {
+    const at = Date.now()
+    const sampleTime = at - 1000
+    const map = new Map()
+    if (includeKnown) {
+      const known = createLedger({ id: 'session-priced', cwd: 'C:\\work\\priced', origin: 'user', title: 'Priced session' }, priceBook)
+      known.meta.title = 'Priced session'
+      applyEvent(known, {
+        type: 'assistant/message', seq: 0, time: sampleTime,
+        data: { turn: 1, step: 1, message: { source: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } }, usage: { inputTokens: 1_000_000, outputTokens: 500_000, cacheReadTokens: 200_000 } },
+      })
+      map.set('session-priced', known)
+    }
+    if (includeUnknown) {
+      const unknown = createLedger({ id: 'session-unpriced', cwd: 'C:\\work\\unpriced', origin: 'user', title: 'Unpriced session' }, priceBook)
+      unknown.meta.title = 'Unpriced session'
+      applyEvent(unknown, {
+        type: 'assistant/message', seq: 0, time: sampleTime,
+        data: { turn: 1, step: 1, message: { source: { provider: 'anthropic', model: 'claude-opus-pro' } }, usage: { inputTokens: 1000, outputTokens: 500 } },
+      })
+      map.set('session-unpriced', unknown)
+    }
+    const snap = buildSnapshot(map, { now: at, range: 'all', pricing: pricingMeta })
+    if (override) snap.pricing = { ...snap.pricing, ...override }
+    return { snap, sampleTime }
+  }
+
+  async function pricingApp(snap) {
+    const fetchState = makeFetch()
+    fetchState.setHandler(async () => ({
+      ok: true, status: 200,
+      async json() { return JSON.parse(JSON.stringify(snap)) },
+    }))
+    const app = await makeApp({ fetchState })
+    const view = await renderSlot(app, 'main')
+    const trailing = await renderSlot(app, 'sidebar.panellist.trailing', { wide: true, active: false })
+    await flush()
+    return { app, root: view.container, trailing: trailing.container }
+  }
+
+  // Known + unknown model in one range: cost includes only the priced model and is marked ≥.
+  {
+    const { snap, sampleTime } = scenarioSnap()
+    const knownCost = costNanoFor('deepseek-v4.1-flash', { input: 1_000_000, read: 200_000, write: 0, output: 500_000 }, sampleTime, priceBook)
+    eq('mixed scenario priced cost counts only known model', snap.stats.costNano, knownCost)
+    eq('mixed scenario unpriced request count', snap.stats.unpricedRequests, 1)
+    eq('mixed scenario unpriced tokens', snap.stats.unpricedTokens, 1500)
+    check('mixed scenario unknown model has zero cost', snap.sessions.find((s) => s.id === 'session-unpriced').costNano === 0)
+    const { app, root, trailing } = await pricingApp(snap)
+    const warnings = Array.from(root.querySelectorAll('.luc-banner')).map(textOf).join('\n')
+    check('dashboard warns about unpriced calls and tokens', warnings.includes('有 1 次调用（1.5K tok）未匹配到官方牌价') && warnings.includes('费用仅合计已定价部分'), warnings)
+    eq('hero cost is marked as a partial total', root.querySelector('.luc-hero-value').textContent, '≥ ' + yuan(knownCost))
+    const badge = trailing.querySelector('[data-luc-sidebar-cost]')
+    eq('sidebar cost badge marks partial pricing', badge.textContent, '全部 · ≥ ' + yuan(knownCost))
+    check('sidebar title explains partial unpriced calls', badge.title.includes('其中 1 次调用未匹配到官方牌价，费用仅合计已定价部分') && badge.title.includes('按 DeepSeek 官方牌价估算，不是实际账单'), badge.title)
+    const modelRows = Array.from(root.querySelectorAll('.luc-rank-card')[0].querySelectorAll('.luc-rank-row'))
+    const knownModelRow = modelRows.find((row) => textOf(row).includes('deepseek-v4.1-flash'))
+    const unknownModelRow = modelRows.find((row) => textOf(row).includes('claude-opus-pro'))
+    check('known model row carries its matched official pricing id', knownModelRow && knownModelRow.querySelector('.luc-family-chip').textContent === 'deepseek-flash')
+    check('unknown model row is labeled unpriced and shows — cost', unknownModelRow && unknownModelRow.querySelector('.luc-family-chip').textContent === '未定价' && unknownModelRow.querySelector('.luc-rank-cost').textContent === '—', unknownModelRow ? textOf(unknownModelRow) : 'missing')
+    const tableRows = Array.from(root.querySelectorAll('.luc-table-row'))
+    const unknownRow = tableRows.find((row) => textOf(row).includes('Unpriced session'))
+    const pricedRow = tableRows.find((row) => textOf(row).includes('Priced session'))
+    eq('unpriced session cost cell shows —', unknownRow.querySelector('.luc-cost-cell').textContent, '—')
+    eq('priced session cost cell shows known cost', pricedRow.querySelector('.luc-cost-cell').textContent, yuan(knownCost))
+    await click(app, unknownRow.querySelector('.luc-session-toggle'))
+    const detail = root.querySelector('.luc-detail-row')
+    check('expanded unpriced session explains excluded cost', textOf(detail).includes('其中 1 次调用未匹配到官方牌价，费用未计入'))
+    eq('unpriced session detail total shows —', detail.querySelector('.luc-detail-total .luc-detail-cost').textContent, '—')
+    await click(app, root.querySelector('.luc-display-trigger'))
+    eq('settings preview mirrors the partial-priced badge', root.querySelector('[data-luc-display-preview]').textContent, badge.textContent)
+    await click(app, root.querySelector('.luc-method-summary'))
+    const methodText = textOf(root.querySelector('.luc-method'))
+    check('methodology price table only lists official models', !methodText.includes('claude-opus-pro') && methodText.includes('deepseek-flash') && methodText.includes('DeepSeek-V4.1-Flash-1214'))
+    eq('no missing keys with unpriced pricing UI', app.missing.size, 0)
+    eq('no errors with unpriced pricing UI', consoleErrors.length, 0)
+    await cleanupApp(app)
+  }
+
+  // All calls unpriced: cost is unavailable rather than ¥0.00.
+  {
+    const { snap } = scenarioSnap({ includeKnown: false, includeUnknown: true })
+    eq('all-unpriced snapshot cost is zero', snap.stats.costNano, 0)
+    eq('all-unpriced snapshot request count', snap.stats.unpricedRequests, 1)
+    const { app, root, trailing } = await pricingApp(snap)
+    eq('all-unpriced hero shows —', root.querySelector('.luc-hero-value').textContent, '—')
+    const warnings = Array.from(root.querySelectorAll('.luc-banner')).map(textOf).join('\n')
+    check('all-unpriced dashboard warning shown', warnings.includes('未匹配到官方牌价') && warnings.includes('费用仅合计已定价部分'), warnings)
+    const badge = trailing.querySelector('[data-luc-sidebar-cost]')
+    eq('all-unpriced sidebar badge shows —', badge.textContent, '全部 · —')
+    check('all-unpriced sidebar title explains unavailable cost', badge.title.includes('所选范围的调用均未匹配到官方牌价，费用暂不可用'), badge.title)
+    await click(app, root.querySelector('.luc-display-trigger'))
+    eq('all-unpriced preview matches —', root.querySelector('[data-luc-display-preview]').textContent, '全部 · —')
+    eq('no missing keys with all-unpriced UI', app.missing.size, 0)
+    eq('no errors with all-unpriced UI', consoleErrors.length, 0)
+    await cleanupApp(app)
+  }
+
+  // Expired pricing after a failed refresh is warned in the dashboard, badge, and methodology.
+  {
+    const { snap } = scenarioSnap({ includeKnown: true, includeUnknown: false })
+    const fetchedAt = Date.now() - 7 * 60 * 60 * 1000
+    const stale = { status: 'stale', fetchedAt, expiresAt: fetchedAt + PRICE_TTL_MS, refreshError: true }
+    snap.pricing = { ...snap.pricing, ...stale }
+    const { app, root, trailing } = await pricingApp(snap)
+    const warnings = Array.from(root.querySelectorAll('.luc-banner')).map(textOf).join('\n')
+    check('stale pricing warning shown on dashboard', warnings.includes('官方牌价刷新失败') && warnings.includes('已过期'), warnings)
+    const badge = trailing.querySelector('[data-luc-sidebar-cost]')
+    eq('stale pricing still shows the cached official cost', badge.textContent, '全部 · ' + yuan(snap.stats.costNano))
+    check('sidebar title explains stale pricing', badge.title.includes('官方牌价缓存已过期且刷新失败，费用按上次抓取的牌价估算'), badge.title)
+    await click(app, root.querySelector('.luc-display-trigger'))
+    eq('stale pricing preview mirrors the badge', root.querySelector('[data-luc-display-preview]').textContent, badge.textContent)
+    check('stale pricing preview keeps range label', root.querySelector('.luc-display-trigger').getAttribute('aria-label').includes('全部'))
+    await click(app, root.querySelector('.luc-method-summary'))
+    check('methodology notes stale pricing cache', textOf(root.querySelector('.luc-method')).includes('牌价缓存已过期且刷新失败'))
+    eq('no missing keys with stale pricing UI', app.missing.size, 0)
+    eq('no errors with stale pricing UI', consoleErrors.length, 0)
+    await cleanupApp(app)
+  }
+
+  // A failed manual refresh while the cache is still valid keeps fresh cost and reports the refresh error.
+  {
+    const { snap } = scenarioSnap({ includeKnown: true, includeUnknown: false, override: { status: 'fresh', refreshError: true } })
+    const { app, root, trailing } = await pricingApp(snap)
+    const warnings = Array.from(root.querySelectorAll('.luc-banner')).map(textOf).join('\n')
+    check('fresh-cache refresh error is surfaced', warnings.includes('官方牌价刷新失败') && warnings.includes('继续使用'), warnings)
+    check('badge title reports cached rates after refresh error', trailing.querySelector('[data-luc-sidebar-cost]').title.includes('官方牌价刷新失败，费用按当前缓存牌价估算'))
+    check('fresh-cache refresh error is not labeled expired', !warnings.includes('已过期'))
+    await click(app, root.querySelector('.luc-method-summary'))
+    check('methodology reports failed refresh while cache valid', textOf(root.querySelector('.luc-method')).includes('上次牌价刷新失败，继续使用'))
+    eq('no missing keys with refresh-error UI', app.missing.size, 0)
+    await cleanupApp(app)
+  }
+}
+
 // 6b. synthetic drilldown regressions
 {
   const mixed = JSON.parse(JSON.stringify(snaps.all))
@@ -839,10 +983,11 @@ const all = snaps.all
   const secondaryKey = 'fake-provider::deepseek-v4-pro'
   const primary = {
     key: multi.modelKey, provider: multi.provider, model: multi.model,
-    family: multi.family || 'flash', costNano: multi.costNano, totalTokens: multi.tokens.totalTokens,
+    pricingModel: multi.pricingModel || 'deepseek-flash', pricingVersion: multi.pricingVersion || 'DeepSeek-V4.1-Flash-1214',
+    costNano: multi.costNano, totalTokens: multi.tokens.totalTokens,
   }
   const secondary = {
-    key: secondaryKey, provider: 'fake-provider', model: 'deepseek-v4-pro', family: 'pro',
+    key: secondaryKey, provider: 'fake-provider', model: 'deepseek-v4-pro', pricingModel: 'deepseek-v4-pro', pricingVersion: 'DeepSeek-V4-Pro-0813',
     costNano: 1, totalTokens: 10,
   }
   multi.models = [primary, secondary]

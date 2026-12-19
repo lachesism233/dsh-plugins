@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-usage-cost",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
-  "description": "Local DSH usage ledger with a customizable sidebar badge and a detailed token, cost, session, and rhythm dashboard",
+  "description": "Local DSH usage ledger with official model-matched pricing (cached), a customizable sidebar badge, and detailed usage analytics",
   "type": "module",
   "exports": {
     ".": "./index.js",
@@ -13,6 +13,7 @@
   "files": [
     "index.js",
     "ledger.js",
+    "pricing.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

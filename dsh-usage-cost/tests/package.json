@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node ledger-test.mjs && node host-test.mjs && node client-test.mjs"
+    "test": "node pricing-test.mjs && node ledger-test.mjs && node host-test.mjs && node client-test.mjs"
   },
   "devDependencies": {
     "jsdom": "24.1.3",

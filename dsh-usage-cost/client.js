@@ -96,8 +96,7 @@ window.__ModuleLoader__.load({
       'models.sessions': '{n} 个会话',
       'models.requests': '{n} 次调用',
       'models.share': '占 {pct}',
-      'models.familyFlash': 'Flash 价',
-      'models.familyPro': 'Pro 价',
+      'models.unpriced': '未定价',
       'models.mixedCount': '共 {n} 个模型',
       'models.clickHint': '点击模型行，可在下方会话明细中筛选',
       'models.empty': '暂无模型记录',
@@ -167,29 +166,36 @@ window.__ModuleLoader__.load({
       'detail.lastUsage': '最近用量',
       'detail.id': '会话 ID',
       'detail.inherited': '已排除从父会话继承的历史用量，避免重复计费；继承的标题与模型上下文仍然保留',
+      'detail.unpriced': '其中 {n} 次调用未匹配到官方牌价，费用未计入。',
       'detail.cacheHit': '缓存命中率 {pct}',
       'detail.activeDays': '活跃 {n} 天',
       'detail.open': '打开会话',
       'detail.openHint': '离开账本，打开这条会话的对话',
       'detail.total': '合计',
-      'method.summary': '数据口径、内置牌价与已知限制',
+      'method.summary': '数据口径、官方牌价与已知限制',
       'method.sourceTitle': '数据从哪来',
       'method.sourceBody': '只读取本机会话日志（包含主会话、子代理与其他来源）。Host 启动或插件加载时扫描一次；当前进程的会话通过持久事件实时追加。点击「刷新」会重新读取全部会话的 live-preferred 快照并补放扫描期间的实时事件，因此也能纳入其他进程的改动、已关闭会话的变化和已删除的会话。',
       'method.tokenTitle': 'Token 怎么算',
       'method.tokenBody': '与内置 tokenUsage 投影一致：取 assistant/message 的最终上报 usage；同一 (turn, step) 的采样互相替换，llm/retry-started 之后的重试另计。未缓存输入、缓存读取、缓存写入、输出互不重叠；reasoningTokens 已包含在输出中，不重复计费。同一 (turn, step) 的重复结算若四个桶完全相同，保留首次结算的时间与路线，不重算费用；缺少有效时间戳的用量样本不计入。',
       'method.costTitle': '费用怎么算',
-      'method.costBody': '按 DeepSeek 公开 API 牌价（人民币 / 百万 tokens）与事件发生时的北京时段逐次估算：工作日 9–12、14–18 点为高峰，其余时间、周末与法定节假日为空闲。分叉会话从父会话继承的历史前缀不计费，但保留其标题与模型上下文，避免重复计费。这不是实际账单：通过 opencode-go 等渠道、订阅或折扣运行时，实际扣费可能不同；未识别的模型按 Flash 牌价估算，缓存写入按未命中输入价估算。',
+      'method.costBody': '按模型名精确匹配 DeepSeek 官方牌价表（人民币 / 百万 tokens），牌价从官方文档「模型 & 价格」抓取并缓存 6 小时；点击「刷新」会强制重新抓取。再按事件发生时的北京时间时段逐次估算：工作日 9–12、14–18 点为高峰，其余时间、周末与法定节假日为空闲。分叉会话从父会话继承的历史前缀不计费，但保留其标题与模型上下文，避免重复计费。这不是实际账单：通过 opencode-go 等渠道、订阅或折扣运行时，实际扣费可能不同。未匹配到官方牌价的模型不套用其他模型价格，而是标记为未定价且不计入费用；缓存写入按未命中输入价估算。',
       'method.limitTitle': '已知限制',
-      'method.limitBody': '只统计当前 Host 观察到的会话日志：已删除的会话不参与，其他机器或其他 DSH_HOME 的会话不在范围内。2026 年法定节假日已内置；之后年份仅按周一至周五规则计算。内置牌价为 2026-12-17 核对值，后续调价需更新 ledger.js。历史费用按当前牌价重算，不代表历史实际扣款。时间戳晚于当前时间的用量样本暂不计入，待时间到达后自然出现。',
-      'method.priceTitle': '内置牌价（CNY / 百万 tokens；空闲 / 高峰）',
-      'method.family': '模型族',
+      'method.limitBody': '只统计当前 Host 观察到的会话日志：已删除的会话不参与，其他机器或其他 DSH_HOME 的会话不在范围内。2026 年法定节假日已内置；之后年份仅按周一至周五规则计算。官方牌价每 6 小时过期并重抓；过期且抓取失败时沿用上次成功缓存并标记过期，首次无缓存且抓取失败时费用显示为 —。历史费用按当前牌价重算，不代表历史实际扣款。时间戳晚于当前时间的用量样本暂不计入，待时间到达后自然出现。',
+      'method.priceTitle': '官方牌价（CNY / 百万 tokens；空闲 / 高峰）',
+      'method.model': '模型',
+      'method.version': '版本',
       'method.hit': '缓存命中',
       'method.miss': '缓存未命中',
       'method.output': '输出',
-      'method.flash': 'Flash',
-      'method.pro': 'Pro',
-      'method.checked': '牌价核对日期：{date}；来源：DeepSeek API 文档「模型 & 价格」。',
-      'method.footer': '所有计算都在本机完成，不发送遥测或外部请求。',
+      'method.checked': '抓取于 {time}（北京时间）· 缓存至 {expires} · 有效期 6 小时；来源：DeepSeek API 文档「模型 & 价格」。',
+      'method.unavailable': '当前没有可用的官方牌价；费用显示为 —，Token 统计不受影响。',
+      'method.refreshError': '上次牌价刷新失败，继续使用 {time} 抓取的缓存价。',
+      'method.stale': '牌价缓存已过期且刷新失败，沿用 {time} 抓取的牌价。',
+      'method.footer': '除抓取 DeepSeek 官方牌价外，用量计算都在本机完成；不发送遥测。',
+      'pricing.unpriced': '有 {n} 次调用（{tokens} tok）未匹配到官方牌价，费用仅合计已定价部分。',
+      'pricing.stale': '官方牌价刷新失败，沿用 {time} 抓取的缓存价（已过期）；费用可能不是最新。',
+      'pricing.refreshFailed': '官方牌价刷新失败，继续使用 {time} 抓取的缓存价。',
+      'pricing.unavailable': '尚未取得官方牌价，费用暂不可用；Token 统计不受影响。',
       'sidebar.trigger': '自定义角标',
       'sidebar.triggerAria': '{label}：{state}',
       'sidebar.heading': '侧边栏角标',
@@ -213,8 +219,13 @@ window.__ModuleLoader__.load({
       'sidebar.rangeLine': '范围：{range}（{start} → {end}，北京时间）',
       'sidebar.tokensValue': 'Token 用量：{compact}（精确 {exact} tokens）',
       'sidebar.costValue': '估算费用：{value}',
-      'sidebar.estimate': '按 DeepSeek 公开牌价估算，不是实际账单',
+      'sidebar.estimate': '按 DeepSeek 官方牌价估算，不是实际账单',
       'sidebar.incomplete': '有 {n} 个会话未能读取，角标数值可能偏小。',
+      'sidebar.unpricedAll': '所选范围的调用均未匹配到官方牌价，费用暂不可用。',
+      'sidebar.unpricedPartial': '其中 {n} 次调用未匹配到官方牌价，费用仅合计已定价部分。',
+      'sidebar.pricingStale': '官方牌价缓存已过期且刷新失败，费用按上次抓取的牌价估算。',
+      'sidebar.pricingRefreshFailed': '官方牌价刷新失败，费用按当前缓存牌价估算。',
+      'sidebar.pricingUnavailable': '尚未取得官方牌价，费用暂不可用。',
       'sidebar.stale': '刷新失败，显示的是上次读取的角标；数据可能已过期。',
     }
 
@@ -301,8 +312,7 @@ window.__ModuleLoader__.load({
       'models.sessions': '{n} sessions',
       'models.requests': '{n} calls',
       'models.share': '{pct} of spend',
-      'models.familyFlash': 'Flash rates',
-      'models.familyPro': 'Pro rates',
+      'models.unpriced': 'Unpriced',
       'models.mixedCount': '{n} models used',
       'models.clickHint': 'Click a model row to filter the session ledger below',
       'models.empty': 'No model usage yet',
@@ -372,29 +382,36 @@ window.__ModuleLoader__.load({
       'detail.lastUsage': 'Last usage',
       'detail.id': 'Session ID',
       'detail.inherited': 'Inherited parent usage was excluded from billing; the inherited title and model context were kept',
+      'detail.unpriced': '{n} call(s) had no matching official rate and are excluded from cost.',
       'detail.cacheHit': '{pct} cache hit rate',
       'detail.activeDays': '{n} active days',
       'detail.open': 'Open session',
       'detail.openHint': 'Leave the ledger and open this conversation',
       'detail.total': 'Total',
-      'method.summary': 'Method, built-in rates, and known limits',
+      'method.summary': 'Method, official rates, and known limits',
       'method.sourceTitle': 'Where the data comes from',
       'method.sourceBody': 'Reads only local session logs (main sessions, subagents, and other origins). The Host scans once at startup or plugin load; sessions in this process append through durable events. “Refresh” re-reads every session’s live-preferred snapshot and replays realtime events that arrived during the scan, so it also reconciles other-process changes, closed sessions, and deletions.',
       'method.tokenTitle': 'How tokens are counted',
       'method.tokenBody': 'Matches the shipped tokenUsage projection: the final reported usage of assistant/message wins; samples for the same (turn, step) replace one another, while a retry after llm/retry-started is counted separately. Uncached input, cache read, cache write, and output are disjoint buckets; reasoningTokens sit inside output and are not counted twice. A repeated settlement with the same four buckets keeps the first timestamp, route and cost; samples without a valid timestamp are not counted.',
       'method.costTitle': 'How cost is estimated',
-      'method.costBody': 'Each sample is priced with DeepSeek’s public API list prices (CNY per million tokens) for its Beijing-time window: weekdays 09:00–12:00 and 14:00–18:00 are peak; all other hours, weekends, and statutory holidays are off-peak. A forked session’s inherited parent prefix is not billed again, while its inherited title and model context are kept. This is not an actual bill: third-party routes such as opencode-go, subscriptions, or discounts bill differently. Unrecognised models use Flash rates, and cache writes use the cache-miss input price.',
+      'method.costBody': 'Each sample is matched by exact model name to the official DeepSeek rate table (CNY per million tokens), fetched from the official Models & pricing page and cached for 6 hours; “Refresh” forces a fresh fetch. It is then priced for its Beijing-time window: weekdays 09:00–12:00 and 14:00–18:00 are peak; all other hours, weekends, and statutory holidays are off-peak. A forked session’s inherited parent prefix is not billed again, while its inherited title and model context are kept. This is not an actual bill: third-party routes such as opencode-go, subscriptions, or discounts bill differently. Models without a matching official entry are marked unpriced instead of borrowing another model’s rates, and cache writes use the cache-miss input price.',
       'method.limitTitle': 'Known limits',
-      'method.limitBody': 'Only logs observable by this Host are counted: deleted sessions do not participate, and other machines or DSH_HOME locations are out of scope. Statutory holidays for 2026 are built in; later years follow the Monday–Friday rule only. Rates were checked on 2026-12-17 and are constants in ledger.js; update them when prices change. Historical usage is repriced at current rates, not at what was actually charged in the past. Usage samples timestamped after the current time are excluded until that time arrives.',
-      'method.priceTitle': 'Built-in rates (CNY / 1M tokens; off-peak / peak)',
-      'method.family': 'Family',
+      'method.limitBody': 'Only logs observable by this Host are counted: deleted sessions do not participate, and other machines or DSH_HOME locations are out of scope. Statutory holidays for 2026 are built in; later years follow the Monday–Friday rule only. Official rates expire and are re-fetched every 6 hours; if expiry and refresh both fail, the last successful cache is kept and marked stale. With no cache and a failed fetch, cost shows —. Historical usage is repriced at current rates, not at what was actually charged in the past. Usage samples timestamped after the current time are excluded until that time arrives.',
+      'method.priceTitle': 'Official rates (CNY / 1M tokens; off-peak / peak)',
+      'method.model': 'Model',
+      'method.version': 'Version',
       'method.hit': 'Cache hit',
       'method.miss': 'Cache miss',
       'method.output': 'Output',
-      'method.flash': 'Flash',
-      'method.pro': 'Pro',
-      'method.checked': 'Rates checked {date}; source: DeepSeek API Docs, Models & pricing.',
-      'method.footer': 'Everything is computed locally; no telemetry or external requests are sent.',
+      'method.checked': 'Fetched {time} (Beijing) · cached until {expires} · 6-hour TTL; source: DeepSeek API Docs, Models & pricing.',
+      'method.unavailable': 'No official rates are available right now; cost shows — and token counts are unaffected.',
+      'method.refreshError': 'The last rate refresh failed; still using rates fetched {time}.',
+      'method.stale': 'The rate cache expired and refresh failed; using rates fetched {time}.',
+      'method.footer': 'Apart from fetching DeepSeek’s official rates, everything is computed locally; no telemetry is sent.',
+      'pricing.unpriced': '{n} call(s) ({tokens} tok) have no matching official rate; cost includes priced calls only.',
+      'pricing.stale': 'Official rate refresh failed; using expired cached rates fetched {time}. Cost may be out of date.',
+      'pricing.refreshFailed': 'Official rate refresh failed; still using cached rates fetched {time}.',
+      'pricing.unavailable': 'Official rates are not available yet, so cost is unavailable; token counts are unaffected.',
       'sidebar.trigger': 'Customize badge',
       'sidebar.triggerAria': '{label}: {state}',
       'sidebar.heading': 'Sidebar badge',
@@ -418,8 +435,13 @@ window.__ModuleLoader__.load({
       'sidebar.rangeLine': 'Period: {range} ({start} → {end}, Beijing time)',
       'sidebar.tokensValue': 'Token usage: {compact} ({exact} exact tokens)',
       'sidebar.costValue': 'Estimated cost: {value}',
-      'sidebar.estimate': 'Estimated from DeepSeek public list prices; not an actual bill',
+      'sidebar.estimate': 'Estimated from DeepSeek official list prices; not an actual bill',
       'sidebar.incomplete': '{n} session(s) could not be read; the badge value may be low.',
+      'sidebar.unpricedAll': 'No call in this period has a matching official rate, so cost is unavailable.',
+      'sidebar.unpricedPartial': '{n} call(s) have no matching official rate; cost covers priced calls only.',
+      'sidebar.pricingStale': 'The official rate cache expired and refresh failed; cost uses the last fetched rates.',
+      'sidebar.pricingRefreshFailed': 'Official rate refresh failed; cost uses the cached rates.',
+      'sidebar.pricingUnavailable': 'No official rates are available yet, so cost is unavailable.',
       'sidebar.stale': 'Refresh failed; showing the last badge reading. Data may be stale.',
     }
 
@@ -477,6 +499,17 @@ window.__ModuleLoader__.load({
       } catch {
         return '¥' + abs.toFixed(2)
       }
+    }
+
+    function costText(costNano, requests, unpricedRequests) {
+      const total = Number(requests) || 0
+      const unpriced = Number(unpricedRequests) || 0
+      if (total > 0 && unpriced >= total) return '—'
+      return (unpriced > 0 ? '≥ ' : '') + formatCost(costNano)
+    }
+
+    function entryCostText(entry) {
+      return entry ? costText(entry.costNano, entry.requests, entry.unpricedRequests) : formatCost(0)
     }
 
     function formatShare(part, total, digits) {
@@ -975,27 +1008,109 @@ window.__ModuleLoader__.load({
         || window.startDate < coverage.startDate || window.endDate > coverage.endDate)) {
         return {
           costNano: 0, totalTokens: 0, startDate: window.startDate, endDate: window.endDate,
+          requests: 0, unpricedRequests: 0, unpricedTokens: 0,
           unavailable: true, coverage,
         }
       }
       let costNano = 0
       let totalTokens = 0
+      let requests = 0
+      let unpricedRequests = 0
+      let unpricedTokens = 0
       if (Array.isArray(snap.days)) {
         for (const day of snap.days) {
           if (day.date >= window.startDate && day.date <= window.endDate) {
             costNano += day.costNano || 0
             totalTokens += day.tokens || 0
+            requests += day.requests || 0
+            unpricedRequests += day.unpricedRequests || 0
+            unpricedTokens += day.unpricedTokens || 0
           }
         }
       }
-      return { costNano, totalTokens, startDate: window.startDate, endDate: window.endDate, unavailable: false, coverage }
+      return {
+        costNano, totalTokens, requests, unpricedRequests, unpricedTokens,
+        startDate: window.startDate, endDate: window.endDate, unavailable: false, coverage,
+      }
     }
 
-    function sidebarValueText(prefs, summary) {
-      if (!summary) return '…'
-      return prefs.metric === 'tokens'
-        ? formatCompactTokens(summary.totalTokens) + ' tok'
-        : formatCost(summary.costNano)
+    function sidebarBadgeDisplay(snap, prefs, t, options = {}) {
+      const stale = Boolean(options.stale)
+      const stateStatus = options.stateStatus || 'idle'
+      const rangeShort = sidebarRangeShort(t, prefs)
+      const summary = snap ? summarizeSidebar(snap, prefs) : null
+      const noReadable = Boolean(snap && snap.incomplete && snap.stats.sessions === 0)
+      const customUnavailable = Boolean(summary && summary.unavailable)
+      const pricing = snap && snap.pricing ? snap.pricing : null
+      const requests = summary ? summary.requests : 0
+      const unpricedRequests = summary ? summary.unpricedRequests : 0
+      const pricingUnavailable = prefs.metric === 'cost' && Boolean(pricing && pricing.status === 'unavailable')
+      const allUnpriced = prefs.metric === 'cost' && requests > 0 && unpricedRequests >= requests
+      const someUnpriced = prefs.metric === 'cost' && unpricedRequests > 0 && !allUnpriced
+
+      let valueText = '…'
+      let prefix = ''
+      if (snap) {
+        if (noReadable || customUnavailable || pricingUnavailable || allUnpriced) {
+          valueText = '—'
+        } else if (prefs.metric === 'tokens') {
+          valueText = formatCompactTokens(summary ? summary.totalTokens : 0) + ' tok'
+          if (snap.incomplete) prefix = '≥ '
+        } else {
+          valueText = formatCost(summary ? summary.costNano : 0)
+          if (snap.incomplete || someUnpriced) prefix = '≥ '
+        }
+      } else if (stateStatus === 'failed') {
+        valueText = '—'
+      }
+
+      let title = t('panel')
+      if (summary && snap) {
+        title += '\n' + t('sidebar.rangeLine', {
+          range: sidebarRangeName(t, prefs), start: summary.startDate, end: summary.endDate,
+        })
+      }
+      if (snap && summary && customUnavailable && !noReadable) {
+        const coverage = summary.coverage
+        title += '\n' + t('sidebar.customOutsideSaved', {
+          start: coverage ? coverage.startDate : '—', end: coverage ? coverage.endDate : '—',
+        })
+      } else if (snap && summary && !noReadable) {
+        if (prefs.metric === 'tokens') {
+          title += '\n' + t('sidebar.tokensValue', {
+            compact: formatCompactTokens(summary.totalTokens), exact: formatExact(summary.totalTokens),
+          })
+          title += '\n' + t('sidebar.estimate')
+        } else if (pricingUnavailable) {
+          title += '\n' + t('sidebar.pricingUnavailable')
+        } else if (allUnpriced) {
+          title += '\n' + t('sidebar.unpricedAll')
+        } else {
+          title += '\n' + t('sidebar.costValue', { value: formatCost(summary.costNano) })
+          title += '\n' + t('sidebar.estimate')
+          if (someUnpriced) {
+            title += '\n' + t('sidebar.unpricedPartial', { n: String(unpricedRequests) })
+          }
+        }
+        if (snap.incomplete) {
+          title += '\n' + t('sidebar.incomplete', { n: String(Math.max(1, snap.failedSessions || 0)) })
+        }
+        if (prefs.metric === 'cost' && pricing && !pricingUnavailable) {
+          if (pricing.status === 'stale') title += '\n' + t('sidebar.pricingStale')
+          else if (pricing.refreshError) title += '\n' + t('sidebar.pricingRefreshFailed')
+        }
+      } else if (!snap && stateStatus === 'failed') {
+        title += '\n' + t('errorTitle')
+      }
+      if (stale) title += '\n' + t('sidebar.stale')
+      title += '\n' + t('sidebar.customizeHint')
+
+      return {
+        rangeShort, summary, stale, noReadable, customUnavailable, pricingUnavailable,
+        allUnpriced, someUnpriced, valueText, prefix, title,
+        visibleValue: prefix + valueText,
+        previewText: (stale ? '! ' : '') + rangeShort + ' · ' + prefix + valueText,
+      }
     }
 
     function SlidersIcon() {
@@ -1016,57 +1131,12 @@ window.__ModuleLoader__.load({
       if (!props.wide) return null
       const snap = state.snap
       const stale = state.status === 'stale' && Boolean(snap)
-      const summary = snap ? summarizeSidebar(snap, prefs) : null
-      const rangeShort = sidebarRangeShort(t, prefs)
-      const noReadable = Boolean(snap && snap.incomplete && snap.stats.sessions === 0)
-      const customUnavailable = Boolean(summary && summary.unavailable)
-      let valueText
-      let prefix = ''
-      if (snap) {
-        if (noReadable || customUnavailable) valueText = '—'
-        else {
-          valueText = sidebarValueText(prefs, summary)
-          if (snap.incomplete) prefix = '≥ '
-        }
-      } else if (state.status === 'failed') {
-        valueText = '—'
-      } else {
-        valueText = '…'
-      }
-
-      let title = t('panel')
-      if (summary && snap) {
-        title += '\n' + t('sidebar.rangeLine', {
-          range: sidebarRangeName(t, prefs), start: summary.startDate, end: summary.endDate,
-        })
-      }
-      if (snap && summary && customUnavailable && !noReadable) {
-        const coverage = summary.coverage
-        title += '\n' + t('sidebar.customOutsideSaved', {
-          start: coverage ? coverage.startDate : '—', end: coverage ? coverage.endDate : '—',
-        })
-      } else if (snap && summary && !noReadable) {
-        if (prefs.metric === 'tokens') {
-          title += '\n' + t('sidebar.tokensValue', {
-            compact: formatCompactTokens(summary.totalTokens), exact: formatExact(summary.totalTokens),
-          })
-        } else {
-          title += '\n' + t('sidebar.costValue', { value: formatCost(summary.costNano) })
-        }
-        title += '\n' + t('sidebar.estimate')
-        if (snap.incomplete) {
-          title += '\n' + t('sidebar.incomplete', { n: String(Math.max(1, snap.failedSessions || 0)) })
-        }
-      } else if (!snap && state.status === 'failed') {
-        title += '\n' + t('errorTitle')
-      }
-      if (stale) title += '\n' + t('sidebar.stale')
-      title += '\n' + t('sidebar.customizeHint')
+      const badge = sidebarBadgeDisplay(snap, prefs, t, { stale, stateStatus: state.status })
 
       return h('span', {
-        title,
+        title: badge.title,
         role: 'img',
-        'aria-label': title,
+        'aria-label': badge.title,
         style: {
           fontSize: '11px', lineHeight: '16px', fontWeight: 500, whiteSpace: 'nowrap',
           color: 'var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary))',
@@ -1080,9 +1150,9 @@ window.__ModuleLoader__.load({
       stale
         ? h('span', { style: { color: 'var(--dsw-alias-state-warn-primary)', fontWeight: 700, marginRight: '3px' } }, '! ')
         : null,
-      h('span', { style: { opacity: .82 } }, rangeShort),
+      h('span', { style: { opacity: .82 } }, badge.rangeShort),
       ' · ',
-      h('span', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' } }, prefix + valueText))
+      h('span', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' } }, badge.visibleValue))
     }
 
     function SidebarDisplaySettings(props) {
@@ -1195,25 +1265,18 @@ window.__ModuleLoader__.load({
 
       const rangeShort = sidebarRangeShort(t, prefsState)
       const metricShort = prefsState.metric === 'tokens' ? t('chart.tokens') : t('chart.cost')
-      const summary = snap ? summarizeSidebar(snap, prefsState) : null
       const coverage = sidebarCoverage(snap)
-      const noReadable = Boolean(snap && snap.incomplete && snap.stats.sessions === 0)
-      const customUnavailable = Boolean(summary && summary.unavailable)
       const stale = allState.status === 'stale' && Boolean(snap)
+      const badge = sidebarBadgeDisplay(snap, prefsState, t, { stale, stateStatus: allState.status })
+      const summary = badge.summary
+      const customUnavailable = badge.customUnavailable
       const savedOutsideError = customUnavailable
         ? (coverage
           ? t('sidebar.customOutsideSaved', { start: coverage.startDate, end: coverage.endDate })
           : t('sidebar.customNoData'))
         : ''
       const resolvedError = error || savedOutsideError
-      let previewValue = '…'
-      if (snap) {
-        if (noReadable || customUnavailable) previewValue = '—'
-        else previewValue = (snap.incomplete ? '≥ ' : '') + sidebarValueText(prefsState, summary)
-      } else if (allState.status === 'failed') {
-        previewValue = '—'
-      }
-      const previewText = (stale ? '! ' : '') + rangeShort + ' · ' + previewValue
+      const previewText = badge.previewText
 
       const dateField = (label, value, onChange) => h('label', { className: 'luc-display-date' },
         h('span', { className: 'luc-display-date-label' }, label),
@@ -1382,12 +1445,12 @@ window.__ModuleLoader__.load({
           h('div', { className: 'luc-hero-top' },
             h('span', { className: 'luc-kpi-label' }, t('cost.label')),
             h('span', { className: 'luc-badge-est' }, t('estimateTag'))),
-          h('div', { className: 'luc-hero-value' }, formatCost(stats.costNano)),
+          h('div', { className: 'luc-hero-value' }, costText(stats.costNano, stats.requests, stats.unpricedRequests)),
           h('div', { className: 'luc-hero-note' }, t('estimateNote')),
           h('div', { className: 'luc-hero-meta' },
-            h('span', null, t('cost.avgDay', { value: formatCost(stats.costNano / dayCount), n: String(stats.activeDays) })),
+            h('span', null, t('cost.avgDay', { value: costText(stats.costNano / dayCount, stats.requests, stats.unpricedRequests), n: String(stats.activeDays) })),
             h('span', { className: 'luc-meta-sep', 'aria-hidden': true }),
-            h('span', null, t('cost.avgSession', { value: formatCost(stats.costNano / Math.max(1, stats.sessions)) })))),
+            h('span', null, t('cost.avgSession', { value: costText(stats.costNano / Math.max(1, stats.sessions), stats.requests, stats.unpricedRequests) })))),
         h('article', { className: 'luc-card luc-kpi' },
           h('span', { className: 'luc-kpi-label' }, t('token.label')),
           h('div', { className: 'luc-kpi-value' }, formatCompactTokens(tokens.totalTokens)),
@@ -1403,7 +1466,7 @@ window.__ModuleLoader__.load({
             read: formatCompactTokens(tokens.cacheReadTokens),
             prompt: formatCompactTokens(prompt),
           })),
-          h('div', { className: 'luc-kpi-extra luc-kpi-extra-good' }, t('cache.saved', { value: formatCost(stats.savedNano) }))),
+          h('div', { className: 'luc-kpi-extra luc-kpi-extra-good' }, t('cache.saved', { value: costText(stats.savedNano, stats.requests, stats.unpricedRequests) }))),
         h('article', { className: 'luc-card luc-kpi' },
           h('span', { className: 'luc-kpi-label' }, t('calls.label')),
           h('div', { className: 'luc-kpi-value' }, String(stats.sessions)),
@@ -1419,8 +1482,8 @@ window.__ModuleLoader__.load({
       const top = topHeatCell(snap)
       const peakPct = formatShare(stats.peakCostNano, stats.costNano, 1)
       const items = [
-        { label: t('insight.avgCall'), value: formatCost(stats.costNano / Math.max(1, stats.requests)), sub: t('insight.avgCallSub') },
-        { label: t('insight.avgSession'), value: formatCost(stats.costNano / Math.max(1, stats.sessions)), sub: t('insight.avgSessionSub') },
+        { label: t('insight.avgCall'), value: costText(stats.costNano / Math.max(1, stats.requests), stats.requests, stats.unpricedRequests), sub: t('insight.avgCallSub') },
+        { label: t('insight.avgSession'), value: costText(stats.costNano / Math.max(1, stats.sessions), stats.requests, stats.unpricedRequests), sub: t('insight.avgSessionSub') },
         { label: t('insight.peakShare'), value: peakPct, sub: t('insight.peakShareSub') },
         top
           ? { label: t('insight.peakSlot'), value: t(WEEKDAY_KEYS[top.weekday]) + ' ' + pad2(top.hour) + ':00', sub: formatCost(top.costNano) + ' · ' + t('insight.peakSlotSub') }
@@ -1493,7 +1556,7 @@ window.__ModuleLoader__.load({
             readoutPrefix,
             readoutDay.date, ' ', t(WEEKDAY_KEYS[weekdayOfDate(readoutDay.date)])),
           h('span', { className: 'luc-readout-items' },
-            h('span', { className: 'luc-readout-item' }, h('strong', null, formatCost(readoutDay.costNano)), ' ', t('chart.cost')),
+            h('span', { className: 'luc-readout-item' }, h('strong', null, entryCostText(readoutDay)), ' ', t('chart.cost')),
             h('span', { className: 'luc-readout-item' }, h('strong', null, formatCompactTokens(readoutDay.tokens)), ' tok'),
             h('span', { className: 'luc-readout-item' }, h('strong', null, formatExact(readoutDay.requests)), ' ', t('unit.calls')),
             h('span', { className: 'luc-readout-item' }, h('strong', null, formatExact(readoutDay.sessions)), ' ', t('unit.sessions'))))
@@ -1515,7 +1578,7 @@ window.__ModuleLoader__.load({
         const highlighted = readoutDay && day.date === readoutDay.date
         const isPinned = pinned !== null && pinned.date === day.date
         const aria = t('chart.barAria', {
-          date: day.date, cost: formatCost(day.costNano),
+          date: day.date, cost: entryCostText(day),
           tokens: formatExact(day.tokens), requests: String(day.requests),
         })
         const togglePin = () => {
@@ -1570,10 +1633,14 @@ window.__ModuleLoader__.load({
       const scroller = h('div', { className: 'luc-chart-scroller' },
         h('div', { className: 'luc-chart-inner', style: { minWidth: Math.max(480, days.length * 8) + 'px' } }, plot))
 
+      const avgText = metric === 'cost'
+        ? costText(avg, snap.stats.requests, snap.stats.unpricedRequests)
+        : metricText(avg)
+      const peakText = metric === 'cost' ? entryCostText(peak) : metricText(peakAmount)
       const footer = h('div', { className: 'luc-chart-footer' },
-        h('span', null, t('chart.avgDay', { value: metricText(avg), days: String(days.length) })),
+        h('span', null, t('chart.avgDay', { value: avgText, days: String(days.length) })),
         h('span', { className: 'luc-chart-footer-sep', 'aria-hidden': true }),
-        h('span', null, t('chart.peakDay', { date: peak.date, value: metricText(peakAmount) })))
+        h('span', null, t('chart.peakDay', { date: peak.date, value: peakText })))
 
       return h('section', { className: 'luc-card luc-trend-card', 'aria-labelledby': 'luc-trend-title' },
         head,
@@ -1602,7 +1669,9 @@ window.__ModuleLoader__.load({
       const hit = cacheHitPct(tokens)
       const savedPct = formatShare(stats.savedNano, stats.costNano + stats.savedNano, 1)
       const summary = segments.map((row) => t(row.labelKey) + ' ' + formatShare(metric === 'cost' ? row.costNano : row.tokens, totalValue, 1)).join(' · ')
-      const centerValue = metric === 'cost' ? formatCost(stats.costNano) : formatCompactTokens(tokens.totalTokens)
+      const centerValue = metric === 'cost'
+        ? costText(stats.costNano, stats.requests, stats.unpricedRequests)
+        : formatCompactTokens(tokens.totalTokens)
       const centerLabel = metric === 'cost' ? t('mix.totalCost') : t('mix.totalTokens')
       return h('section', { className: 'luc-card luc-mix-card', 'aria-labelledby': 'luc-mix-title' },
         h(CardHead, {
@@ -1664,7 +1733,9 @@ window.__ModuleLoader__.load({
           const active = Boolean(filter && filter.kind === 'model' && filter.key === model.key)
           const name = model.model || t('models.unknown')
           const provider = model.provider || t('models.unknownProvider')
-          const pct = formatShare(model.costNano, total, 1)
+          const pct = model.unpricedRequests > 0 && model.unpricedRequests >= model.requests
+            ? '—'
+            : formatShare(model.costNano, total, 1)
           const width = model.costNano > 0 && total > 0 ? (model.costNano / total * 100) + '%' : '0%'
           return h('button', {
             type: 'button', key: model.key,
@@ -1674,10 +1745,12 @@ window.__ModuleLoader__.load({
           },
           h('span', { className: 'luc-rank-top' },
             h('span', { className: 'luc-rank-name' }, name),
-            h('span', { className: 'luc-rank-cost' }, formatCost(model.costNano))),
+            h('span', { className: 'luc-rank-cost' }, entryCostText(model))),
           h('span', { className: 'luc-rank-meta' },
             h('span', { className: 'luc-provider-chip' }, provider),
-            h('span', { className: 'luc-family-chip' }, t(model.family === 'pro' ? 'models.familyPro' : 'models.familyFlash')),
+            h('span', {
+              className: 'luc-family-chip', title: model.pricingVersion || undefined,
+            }, model.pricingModel || t('models.unpriced')),
             h('span', null, t('models.sessions', { n: String(model.sessions) })),
             h('span', null, t('models.requests', { n: formatExact(model.requests) })),
             h('span', { className: 'luc-rank-share' }, pct)),
@@ -1688,7 +1761,7 @@ window.__ModuleLoader__.load({
       let originBlock = null
       if (origins.length > 0) {
         const originSummary = origins.map((origin) => {
-          return originLabel(t, origin.origin) + ' ' + formatCost(origin.costNano) + ' (' + formatShare(origin.costNano, total, 1) + ')'
+          return originLabel(t, origin.origin) + ' ' + entryCostText(origin) + ' (' + formatShare(origin.costNano, total, 1) + ')'
         }).join(' · ')
         const stack = h('div', {
           className: 'luc-stack', role: 'img', 'aria-label': t('origin.aria') + ' ' + originSummary,
@@ -1696,14 +1769,14 @@ window.__ModuleLoader__.load({
           key: origin.origin,
           className: cx('luc-stack-seg', originColorClass(origin.origin)),
           style: { width: (origin.costNano > 0 && total > 0 ? origin.costNano / total * 100 : 0) + '%' },
-          title: originLabel(t, origin.origin) + ' · ' + formatCost(origin.costNano) + ' · ' + formatShare(origin.costNano, total, 1),
+          title: originLabel(t, origin.origin) + ' · ' + entryCostText(origin) + ' · ' + formatShare(origin.costNano, total, 1),
         })))
         const legend = h('div', { className: 'luc-origin-legend' }, origins.map((origin) => h('div', {
           className: 'luc-origin-item', key: origin.origin,
         },
         h('i', { className: cx('luc-dot', originColorClass(origin.origin)), 'aria-hidden': true }),
         h('span', { className: 'luc-origin-name' }, originLabel(t, origin.origin)),
-        h('span', { className: 'luc-origin-cost' }, formatCost(origin.costNano)),
+        h('span', { className: 'luc-origin-cost' }, entryCostText(origin)),
         h('span', { className: 'luc-origin-share' }, formatShare(origin.costNano, total, 1)),
         h('span', { className: 'luc-origin-count' }, t('models.sessions', { n: String(origin.sessions) })))))
         originBlock = h('div', { className: 'luc-origin-block' },
@@ -1739,7 +1812,7 @@ window.__ModuleLoader__.load({
           },
           h('span', { className: 'luc-rank-top' },
             h('span', { className: 'luc-rank-name' }, name),
-            h('span', { className: 'luc-rank-cost' }, formatCost(ws.costNano))),
+            h('span', { className: 'luc-rank-cost' }, entryCostText(ws))),
           h('span', { className: 'luc-rank-meta' },
             h('span', { className: 'luc-rank-path', title: ws.cwd || '' }, ws.cwd || t('ws.none')),
             h('span', null, t('models.sessions', { n: String(ws.sessions) })),
@@ -1923,12 +1996,15 @@ window.__ModuleLoader__.load({
             h('div', { className: 'luc-detail-line luc-detail-total' },
               h('span', { className: 'luc-detail-label' }, t('detail.total')),
               h('span', { className: 'luc-detail-amount' }, formatExact(s.tokens.totalTokens), h('span', { className: 'luc-detail-unit' }, ' tok')),
-              h('span', { className: 'luc-detail-cost' }, formatCost(s.costNano)))),
+              h('span', { className: 'luc-detail-cost' }, entryCostText(s)))),
           s.tokens.reasoningTokens > 0
             ? h('div', { className: 'luc-detail-note' }, t('mix.reasoning', { n: formatExact(s.tokens.reasoningTokens) }))
             : null,
           s.inheritedExcluded
             ? h('div', { className: 'luc-detail-note' }, t('detail.inherited'))
+            : null,
+          s.unpricedRequests > 0
+            ? h('div', { className: 'luc-detail-note' }, t('detail.unpriced', { n: formatExact(s.unpricedRequests) }))
             : null),
         h('div', { className: 'luc-detail-col' },
           h('h3', { className: 'luc-detail-h' }, t('detail.factsTitle')),
@@ -2027,7 +2103,9 @@ window.__ModuleLoader__.load({
                   const expanded = expandedId === s.id
                   const title = s.title || t('table.untitled')
                   const detailId = 'luc-session-detail-' + index
-                  const share = formatShare(s.costNano, snap.stats.costNano, 1)
+                  const share = s.unpricedRequests > 0 && s.unpricedRequests >= s.requests
+                    ? '—'
+                    : formatShare(s.costNano, snap.stats.costNano, 1)
                   const tokensTitle = t('table.tokensTitle', {
                     total: formatExact(s.tokens.totalTokens), input: formatExact(s.tokens.uncachedInputTokens),
                     read: formatExact(s.tokens.cacheReadTokens), output: formatExact(s.tokens.outputTokens),
@@ -2057,7 +2135,7 @@ window.__ModuleLoader__.load({
                         h('span', { className: 'luc-model-text', title: modelTitle }, s.model || t('models.unknown')),
                         h('span', { className: 'luc-cell-sub' }, mixedCount > 1 ? t('models.mixedCount', { n: String(mixedCount) }) : (s.provider || t('models.unknownProvider')))),
                       h('td', { className: 'luc-td luc-td-cost' },
-                        h('span', { className: 'luc-cost-cell' }, formatCost(s.costNano)),
+                        h('span', { className: 'luc-cost-cell' }, entryCostText(s)),
                         h('span', { className: 'luc-cell-sub' }, share)),
                       h('td', { className: 'luc-td luc-td-tokens', title: tokensTitle },
                         h('span', { className: 'luc-token-cell' }, formatCompactTokens(s.tokens.totalTokens)),
@@ -2081,12 +2159,18 @@ window.__ModuleLoader__.load({
       const { snap, t } = props
       const pricing = snap && snap.pricing ? snap.pricing : null
       if (!pricing) return null
-      const rateRows = [['flash', t('method.flash')], ['pro', t('method.pro')]]
-      const rates = pricing.rates || {}
+      const models = Array.isArray(pricing.models) ? pricing.models : []
+      const statusNote = pricing.status === 'unavailable'
+        ? t('method.unavailable')
+        : pricing.status === 'stale'
+          ? t('method.stale', { time: formatDateTime(pricing.fetchedAt) })
+          : pricing.refreshError
+            ? t('method.refreshError', { time: formatDateTime(pricing.fetchedAt) })
+            : null
       return h('details', { className: 'luc-card luc-method' },
         h('summary', { className: 'luc-method-summary' },
           h('span', { className: 'luc-method-summary-text' }, h('span', { className: 'luc-method-chev', 'aria-hidden': true }, '›'), t('method.summary')),
-          h('span', { className: 'luc-method-verified' }, 'CNY · ' + pricing.checkedAt)),
+          h('span', { className: 'luc-method-verified' }, 'CNY · ' + (pricing.checkedAt || '—'))),
         h('div', { className: 'luc-method-body' },
           h('div', { className: 'luc-method-grid' },
             h('section', null, h('h3', { className: 'luc-method-h' }, t('method.sourceTitle')), h('p', { className: 'luc-method-p' }, t('method.sourceBody'))),
@@ -2095,23 +2179,30 @@ window.__ModuleLoader__.load({
             h('section', null, h('h3', { className: 'luc-method-h' }, t('method.limitTitle')), h('p', { className: 'luc-method-p' }, t('method.limitBody')))),
           h('div', { className: 'luc-price-wrap' },
             h('h3', { className: 'luc-method-h' }, t('method.priceTitle')),
-            h('table', { className: 'luc-price-table' },
-              h('thead', null, h('tr', null,
-                h('th', { scope: 'col' }, t('method.family')),
-                h('th', { scope: 'col' }, t('method.hit')),
-                h('th', { scope: 'col' }, t('method.miss')),
-                h('th', { scope: 'col' }, t('method.output')))),
-              h('tbody', null, rateRows.map(([family, label]) => {
-                const rate = rates[family] || {}
-                const cell = (pair) => (Array.isArray(pair) ? formatRate(pair[0]) + ' / ' + formatRate(pair[1]) : '—')
-                return h('tr', { key: family },
-                  h('th', { scope: 'row' }, label),
-                  h('td', null, cell(rate.hit)),
-                  h('td', null, cell(rate.miss)),
-                  h('td', null, cell(rate.out)))
-              })))),
+            statusNote ? h('p', { className: 'luc-method-p luc-pricing-status' }, statusNote) : null,
+            models.length > 0
+              ? h('table', { className: 'luc-price-table' },
+                h('thead', null, h('tr', null,
+                  h('th', { scope: 'col' }, t('method.model')),
+                  h('th', { scope: 'col' }, t('method.hit')),
+                  h('th', { scope: 'col' }, t('method.miss')),
+                  h('th', { scope: 'col' }, t('method.output')))),
+                h('tbody', null, models.map((entry) => {
+                  const rate = entry.rates || {}
+                  const cell = (pair) => (Array.isArray(pair) ? formatRate(pair[0]) + ' / ' + formatRate(pair[1]) : '—')
+                  return h('tr', { key: entry.id },
+                    h('th', { scope: 'row' },
+                      h('div', null, entry.id),
+                      entry.version ? h('div', { className: 'luc-price-version' }, entry.version) : null),
+                    h('td', null, cell(rate.hit)),
+                    h('td', null, cell(rate.miss)),
+                    h('td', null, cell(rate.out)))
+                })))
+              : null),
           h('div', { className: 'luc-method-foot' },
-            h('span', null, t('method.checked', { date: pricing.checkedAt })),
+            pricing.fetchedAt && pricing.expiresAt
+              ? h('span', null, t('method.checked', { time: formatDateTime(pricing.fetchedAt), expires: formatDateTime(pricing.expiresAt) }))
+              : h('span', null, t('method.unavailable')),
             h('span', null, t('method.footer')))))
     }
 
@@ -2161,6 +2252,22 @@ window.__ModuleLoader__.load({
       const warnings = []
       if (snap && snap.incomplete && !noUsableSnapshot) {
         warnings.push({ tone: 'warn', text: t('incomplete', { n: String(Math.max(1, snap.failedSessions || 0)) }) })
+      }
+      if (snap && snap.stats.unpricedRequests > 0) {
+        warnings.push({ tone: 'warn', text: t('pricing.unpriced', {
+          n: formatExact(snap.stats.unpricedRequests),
+          tokens: formatCompactTokens(snap.stats.unpricedTokens),
+        }) })
+      }
+      if (snap && snap.pricing) {
+        const fetched = formatDateTime(snap.pricing.fetchedAt)
+        if (snap.pricing.status === 'unavailable') {
+          warnings.push({ tone: 'warn', text: t('pricing.unavailable') })
+        } else if (snap.pricing.status === 'stale') {
+          warnings.push({ tone: 'warn', text: t('pricing.stale', { time: fetched }) })
+        } else if (snap.pricing.refreshError) {
+          warnings.push({ tone: 'warn', text: t('pricing.refreshFailed', { time: fetched }) })
+        }
       }
       if (statusText) warnings.push({ tone: 'warn', text: statusText })
 
@@ -2548,7 +2655,10 @@ html[data-platform='darwin'] .luc-header { padding-top: calc(28px + var(--dsh-fr
 .luc-price-table th, .luc-price-table td { padding: 6px 12px 6px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); text-align: left; white-space: nowrap; }
 .luc-price-table th { color: var(--luc-text-tertiary); font-size: 11px; font-weight: 500; }
 .luc-price-table tbody th { color: var(--dsw-alias-label-primary); font-weight: 600; }
+.luc-price-table tbody th { white-space: normal; }
+.luc-price-version { color: var(--luc-text-tertiary); font-size: 10px; line-height: 14px; font-weight: 400; }
 .luc-price-table td { color: var(--dsw-alias-label-secondary); }
+.luc-pricing-status { margin: 6px 0 0; color: var(--dsw-alias-state-warn-primary); }
 .luc-method-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 20px; margin-top: 14px; color: var(--luc-text-tertiary); font-size: 11px; line-height: 17px; }
 
 /* Responsive */

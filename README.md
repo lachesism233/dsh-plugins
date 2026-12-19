@@ -4,14 +4,14 @@ Lachesism233 的 DeepSeek Harness（DSH）插件合集。每个子目录都是�
 
 | 插件 | 包名 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| [`dsh-usage-cost`](./dsh-usage-cost/README.md) | `@local/dsh-usage-cost` | 0.4.0 | 本地用量与费用账本：可自定义侧边栏角标（费用 / Token、今天 / 近 7 天 / 近 30 天 / 全部 / 自定义起止日期、始终显示范围）以及详细的用量看板。输入框下方保持 DSH 原样。 |
+| [`dsh-usage-cost`](./dsh-usage-cost/README.md) | `@local/dsh-usage-cost` | 0.5.0 | 本地用量与费用账本：按精确模型名匹配 DeepSeek 官方实时牌价（缓存 6 小时、可手动刷新，未匹配模型不套用 Flash 价）；可自定义侧边栏角标（费用 / Token、今天 / 近 7 天 / 近 30 天 / 全部 / 自定义起止日期）以及详细用量看板。输入框下方保持 DSH 原样。 |
 
 ## 插件简介：dsh-usage-cost
 
 - **侧边栏入口与可自定义角标**：`用量与费用` 入口打开看板；行尾角标默认显示 `全部 · ¥…`，看板右上角 **自定义角标** 可切换 `费用 / Token`、`今天 / 近 7 天 / 近 30 天 / 全部 / 自定义日期`，范围标签始终随数值显示；设置保存在浏览器 `localStorage`。
 - **详细看板**：可按今天 / 近 7 天 / 近 30 天 / 全部切换，查看总览 KPI、花费趋势（费用 / Token）、费用与 Token 构成、模型 / 工作区 / 会话来源拆解、星期 × 小时热力图，以及可搜索、排序、筛选、展开的会话明细。
-- **数据与隐私**：只读本机 `$DSH_HOME/sessions` 会话日志；Host 只注册经 DSH 会话认证的只读本地快照端点；不访问外部网络、不需要 API key。
-- **费用口径**：按 [DeepSeek 公开牌价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) 与事件发生时的北京时间峰谷时段逐次估算，**是估算不是实际账单**；其他或未识别的模型按 Flash 牌价估算。详细口径与限制见 [插件说明](./dsh-usage-cost/README.md)。
+- **数据与隐私**：用量只读本机 `$DSH_HOME/sessions` 会话日志；Host 只注册经 DSH 会话认证的只读本地快照端点；不需要 API key、不发送遥测。唯一的对外请求是 Host 抓取公开的 DeepSeek 官方牌价页（默认缓存 6 小时）。
+- **费用口径**：按模型名精确匹配从 [DeepSeek 模型 & 价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) 抓取到的官方牌价，再按事件发生时的北京时间峰谷时段逐次估算，**是估算不是实际账单**。官方未列出的模型标记为未定价，不再默认按 Flash 价估算；牌价缓存 6 小时后过期，点「刷新」会立即重抓。详细口径与限制见 [插件说明](./dsh-usage-cost/README.md)。
 - **不接管输入框**：插件不占用 `conversation.composer.dock`，输入框下方仍是 DSH 内置用量显示。
 
 ## 安装插件
@@ -59,8 +59,8 @@ plugin_manager(action: "remove_bundle", target: "@local/dsh-usage-cost")
 ## 要求
 
 - DSH Web（桌面版或 `dsh web`）。当前版本在 DSH `0.3.0-rc.3` 上开发与验证，`engines.dsh` 为 `^0.3.0-rc.3`；跨 DSH 大版本可能不兼容，升级 DSH 后请回归一次。
-- 无第三方运行时依赖、无构建步骤：`index.js`、`ledger.js` 与预构建的 `client.js` 就是运行产物。
-- 只读取当前 Host 可见的本机会话日志；运行插件本身不需要网络或凭据。
+- 无第三方运行时依赖、无构建步骤：`index.js`、`ledger.js`、`pricing.js` 与预构建的 `client.js` 就是运行产物。
+- 只读取当前 Host 可见的本机会话日志；不需要任何凭据。唯一网络请求是首次或缓存过期后从 `api-docs.deepseek.com` 获取官方牌价；离线时可使用尚未过期的缓存，缓存失效则如实显示牌价不可用。
 
 ## 目录约定
 
@@ -73,7 +73,8 @@ dsh-plugins/
     ├── package.json              # dsh.bundle.patch + dsh.client
     ├── cordis.patch.yml          # 插入 profile 的 Loader 行
     ├── index.js                  # Host half（ESM）
-    ├── ledger.js                 # 纯函数账本 / 定价 / 聚合
+    ├── pricing.js                # 官方牌价抓取、模型匹配与 6 小时缓存
+    ├── ledger.js                 # 纯函数账本 / 计费 / 聚合
     ├── client.js                 # Client half（window.__ModuleLoader__ 工厂）
     ├── locale/*.json             # Plugin Manager 展示文案（8 种语言）
     ├── icon.svg                  # 插件图标
@@ -89,7 +90,7 @@ npm install
 npm test
 ```
 
-测试包含纯函数与合成事件用例，以及读取本机真实 `$DSH_HOME/sessions` 的本地集成用例（`ledger-test.mjs`、`client-test.mjs`）；需要本机有 DSH 会话数据。测试不会把会话内容写入仓库。测试依赖 React、ReactDOM、jsdom 只安装在 `dsh-usage-cost/tests/`，不会进入插件运行时。
+测试包含官方牌价解析与缓存/过期/重试用例（`pricing-test.mjs`，本地 fixture + 假 fetch，不联网）、纯函数与合成事件用例，以及读取本机真实 `$DSH_HOME/sessions` 的本地集成用例（`ledger-test.mjs`、`client-test.mjs`）；后者需要本机有 DSH 会话数据。测试不会把会话内容写入仓库。测试依赖 React、ReactDOM、jsdom 只安装在 `dsh-usage-cost/tests/`，不会进入插件运行时。
 
 ## 许可
 

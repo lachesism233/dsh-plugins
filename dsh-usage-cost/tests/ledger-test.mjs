@@ -3,7 +3,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import {
-  PRICING,
   applyEvent,
   applyHeader,
   beijingDate,
@@ -12,9 +11,9 @@ import {
   createLedger,
   isPeakTime,
   priceUsage,
-  pricingFamily,
   rangeWindow,
 } from '../ledger.js'
+import { parseDeepSeekPricingMarkdown, pricingView, resolveModelPrice } from '../pricing.js'
 
 let failures = 0
 let checks = 0
@@ -27,6 +26,10 @@ function eq(name, actual, expected) {
   check(name + ' [' + actual + ']', ok, 'expected ' + expected)
 }
 const bj = (s) => Date.parse(s + '+08:00')
+const pricingFixture = fs.readFileSync(new URL('./fixtures/deepseek-pricing.md', import.meta.url), 'utf8')
+const bookTime = bj('2026-12-17T20:00:00')
+const priceBook = parseDeepSeekPricingMarkdown(pricingFixture, { fetchedAt: bookTime })
+const pricingMeta = () => pricingView({ book: priceBook, status: 'fresh', error: null, errorAt: null }, bookTime + 1000)
 
 // pricing helpers
 eq('peak Thu 10:00', isPeakTime(bj('2026-12-17T10:00:00')), true)
@@ -38,14 +41,16 @@ eq('offpeak Sat 10:00', isPeakTime(bj('2026-12-19T10:00:00')), false)
 eq('offpeak holiday 2026-10-01 10:00', isPeakTime(bj('2026-10-01T10:00:00')), false)
 eq('peak Fri 2026-12-18 09:00', isPeakTime(bj('2026-12-18T09:00:00')), true)
 eq('peak 2026-10-08 10:00 (after holiday)', isPeakTime(bj('2026-10-08T10:00:00')), true)
-eq('flash family', pricingFamily('deepseek-v4.1-flash'), 'flash')
-eq('pro family', pricingFamily('deepseek-v4-pro'), 'pro')
-eq('pro dotted family', pricingFamily('deepseek-v4.1-pro'), 'pro')
-eq('foreign pro does not borrow DeepSeek Pro rates', pricingFamily('claude-opus-pro'), 'flash')
-eq('unknown falls back to flash', pricingFamily('some-model'), 'flash')
-eq('no model falls back to flash', pricingFamily(null), 'flash')
+eq('v4.1 flash resolves to official flash column', resolveModelPrice(priceBook, 'deepseek-v4.1-flash').id, 'deepseek-flash')
+eq('pro resolves to official pro column', resolveModelPrice(priceBook, 'deepseek-v4-pro').id, 'deepseek-v4-pro')
+eq('legacy flash alias resolves', resolveModelPrice(priceBook, 'deepseek-v4-flash').id, 'deepseek-flash')
+eq('foreign pro does not borrow DeepSeek prices', resolveModelPrice(priceBook, 'claude-opus-pro'), null)
+eq('unknown model is unpriced', resolveModelPrice(priceBook, 'some-model'), null)
+eq('missing model is unpriced', resolveModelPrice(priceBook, null), null)
 
-const priced = priceUsage('deepseek-v4.1-flash', { input: 100, read: 1000, write: 20, output: 50 }, bj('2026-12-17T10:00:00'))
+const priced = priceUsage('deepseek-v4.1-flash', { input: 100, read: 1000, write: 20, output: 50 }, bj('2026-12-17T10:00:00'), priceBook)
+eq('priced sample flag', priced.priced, true)
+eq('priced sample uses flash column', priced.pricingModel, 'deepseek-flash')
 eq('peak input bucket', priced.inputNano, 100 * 2 * 1000)
 eq('peak cache bucket', priced.cacheReadNano, 1000 * 0.04 * 1000)
 eq('peak write bucket', priced.cacheWriteNano, 20 * 2 * 1000)
@@ -53,12 +58,17 @@ eq('peak output bucket', priced.outputNano, 50 * 8 * 1000)
 eq('buckets sum to total', priced.inputNano + priced.cacheReadNano + priced.cacheWriteNano + priced.outputNano, priced.costNano)
 eq('peak flag', priced.peak, true)
 eq('saved vs miss', priced.savedNano, Math.round(1000 * (2 - 0.04) * 1000))
-eq('costNanoFor wrapper', costNanoFor('deepseek-v4.1-flash', { input: 100, read: 1000, write: 20, output: 50 }, bj('2026-12-17T10:00:00')), priced.costNano)
-eq('pro offpeak output', costNanoFor('deepseek-v4-pro', { input: 0, read: 0, write: 0, output: 1000000 }, bj('2026-12-17T20:00:00')), 13500000000)
+eq('costNanoFor wrapper', costNanoFor('deepseek-v4.1-flash', { input: 100, read: 1000, write: 20, output: 50 }, bj('2026-12-17T10:00:00'), priceBook), priced.costNano)
+eq('pro offpeak output', costNanoFor('deepseek-v4-pro', { input: 0, read: 0, write: 0, output: 1000000 }, bj('2026-12-17T20:00:00'), priceBook), 13500000000)
+const unpricedUsage = priceUsage('claude-opus-pro', { input: 100, read: 1000, write: 20, output: 50 }, bj('2026-12-17T10:00:00'), priceBook)
+eq('unknown model is unpriced, not Flash-priced', unpricedUsage.priced, false)
+eq('unknown model cost zero', unpricedUsage.costNano, 0)
+eq('unknown model saved zero', unpricedUsage.savedNano, 0)
+eq('unknown model still has peak flag', unpricedUsage.peak, true)
 
 // fold semantics
 const header = { id: 'session-test', createdAt: bj('2026-12-15T09:00:00'), cwd: 'C:\\work\\demo', origin: 'subagent', delegationDepth: 1, parentSession: 'parent', agentPreset: 'standard' }
-const ledger = createLedger(header)
+const ledger = createLedger(header, priceBook)
 eq('header id', ledger.meta.id, 'session-test')
 eq('header cwd', ledger.meta.cwd, 'C:\\work\\demo')
 eq('header depth', ledger.meta.depth, 1)
@@ -75,7 +85,8 @@ const baseInput = { inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000, c
 applyEvent(ledger, { type: 'assistant/message', seq: 4, time: bj('2026-12-17T10:00:00'), data: { turn: 1, step: 1, message: { source: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } }, usage: baseInput } })
 eq('first sample stored', ledger.samples.length, 1)
 eq('first sample tokens', ledger.samples[0].tokens.totalTokens, 1150)
-eq('first sample cost', ledger.samples[0].costNano, costNanoFor('deepseek-v4.1-flash', { input: 100, read: 1000, write: 0, output: 50 }, bj('2026-12-17T10:00:00')))
+eq('first sample cost', ledger.samples[0].costNano, costNanoFor('deepseek-v4.1-flash', { input: 100, read: 1000, write: 0, output: 50 }, bj('2026-12-17T10:00:00'), priceBook))
+eq('first sample pricing model', ledger.samples[0].pricingModel, 'deepseek-flash')
 eq('first sample is peak', ledger.samples[0].peak, true)
 eq('first sample model', ledger.samples[0].model, 'deepseek-v4.1-flash')
 
@@ -84,7 +95,7 @@ const nextInput = { inputTokens: 120, outputTokens: 60, cacheReadTokens: 1200, c
 applyEvent(ledger, { type: 'assistant/message', seq: 5, time: bj('2026-12-17T10:01:00'), data: { turn: 1, step: 1, message: { source: { provider: 'opencode-go', model: 'deepseek-v4.1-flash' } }, usage: nextInput } })
 eq('replacement keeps one sample', ledger.samples.length, 1)
 eq('replacement total', ledger.samples[0].tokens.totalTokens, 1380)
-eq('replacement cost', ledger.samples[0].costNano, costNanoFor('deepseek-v4.1-flash', { input: 120, read: 1200, write: 0, output: 60 }, bj('2026-12-17T10:01:00')))
+eq('replacement cost', ledger.samples[0].costNano, costNanoFor('deepseek-v4.1-flash', { input: 120, read: 1200, write: 0, output: 60 }, bj('2026-12-17T10:01:00'), priceBook))
 
 // Retry closes the replacement slot; the attempt after it adds a fresh sample.
 applyEvent(ledger, { type: 'llm/retry-started', seq: 6, time: bj('2026-12-17T20:00:00'), data: { turn: 1, step: 1 } })
@@ -92,13 +103,13 @@ applyEvent(ledger, { type: 'assistant/attempt', seq: 7, time: bj('2026-12-17T20:
 eq('retry attempt adds sample', ledger.samples.length, 2)
 eq('retry attempt is off-peak', ledger.samples[1].peak, false)
 eq('retry attempt tokens', ledger.samples[1].tokens.totalTokens, 135)
-eq('retry attempt cost', ledger.samples[1].costNano, costNanoFor('deepseek-v4.1-flash', { input: 30, read: 100, write: 0, output: 5 }, bj('2026-12-17T20:00:00')))
+eq('retry attempt cost', ledger.samples[1].costNano, costNanoFor('deepseek-v4.1-flash', { input: 30, read: 100, write: 0, output: 5 }, bj('2026-12-17T20:00:00'), priceBook))
 
 // New step on a Pro route: source model wins and pricing family follows it.
 applyEvent(ledger, { type: 'assistant/message', seq: 8, time: bj('2026-12-17T15:00:00'), data: { turn: 1, step: 2, message: { source: { provider: 'opencode-go', model: 'deepseek-v4-pro' } }, usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 100, reasoningTokens: 4 } } })
 eq('pro route adds sample', ledger.samples.length, 3)
 eq('pro route model recorded', ledger.samples[2].model, 'deepseek-v4-pro')
-eq('pro route peak cost', ledger.samples[2].costNano, costNanoFor('deepseek-v4-pro', { input: 10, read: 100, write: 0, output: 10 }, bj('2026-12-17T15:00:00')))
+eq('pro route peak cost', ledger.samples[2].costNano, costNanoFor('deepseek-v4-pro', { input: 10, read: 100, write: 0, output: 10 }, bj('2026-12-17T15:00:00'), priceBook))
 eq('reasoning tracked inside output', ledger.samples[2].tokens.reasoningTokens, 4)
 eq('reasoning not added to total', ledger.samples[2].tokens.totalTokens, 120)
 eq('model updated from message source', ledger.model, 'deepseek-v4-pro')
@@ -119,7 +130,7 @@ eq('stream fallback tokens', ledger.samples[3].tokens.totalTokens, 61)
 
 // An equal-bucket restatement keeps the first settled sample (same timestamp, route and cost).
 {
-  const eqLedger = createLedger({ id: 'session-equal' })
+  const eqLedger = createLedger({ id: 'session-equal' }, priceBook)
   const firstTime = bj('2026-12-17T10:00:00')
   applyEvent(eqLedger, { type: 'assistant/message', seq: 0, time: firstTime, data: { turn: 1, step: 1, message: { source: { provider: 'p', model: 'deepseek-v4.1-flash' } }, usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000 } } })
   const firstRecord = { ...eqLedger.samples[0], tokens: { ...eqLedger.samples[0].tokens }, costByBucket: { ...eqLedger.samples[0].costByBucket } }
@@ -138,7 +149,7 @@ eq('stream fallback tokens', ledger.samples[3].tokens.totalTokens, 61)
 
 // Missing, non-numeric, or Date-invalid timestamps cannot be placed on a day/price window.
 {
-  const badTime = createLedger({ id: 'session-bad-time' })
+  const badTime = createLedger({ id: 'session-bad-time' }, priceBook)
   applyEvent(badTime, { type: 'assistant/message', seq: 0, time: undefined, data: { turn: 1, step: 1, usage: { inputTokens: 100, outputTokens: 100 } } })
   applyEvent(badTime, { type: 'assistant/message', seq: 1, time: '2026-12-17T10:00:00Z', data: { turn: 1, step: 2, usage: { inputTokens: 100, outputTokens: 100 } } })
   applyEvent(badTime, { type: 'assistant/message', seq: 2, time: 1e20, data: { turn: 1, step: 3, usage: { inputTokens: 100, outputTokens: 100 } } })
@@ -153,7 +164,7 @@ eq('stream fallback tokens', ledger.samples[3].tokens.totalTokens, 61)
 const now = bj('2026-12-17T23:00:00')
 const ledgers = new Map()
 function addSession(id, meta, samples) {
-  const l = createLedger({ id, createdAt: bj('2026-12-01T00:00:00'), ...meta })
+  const l = createLedger({ id, createdAt: bj('2026-12-01T00:00:00'), ...meta }, priceBook)
   samples.forEach((s, index) => {
     applyEvent(l, {
       type: 'assistant/message', seq: index + 1, time: s.time,
@@ -179,7 +190,7 @@ addSession('s-other', { cwd: 'C:\\work\\beta', origin: 'user', title: 'Beta' }, 
   { time: bj('2026-12-16T20:30:00'), turn: 1, step: 1, usage: { inputTokens: 1000000, outputTokens: 0, cacheReadTokens: 1000000 } },
 ])
 
-const all = buildSnapshot(ledgers, { now, range: 'all' })
+const all = buildSnapshot(ledgers, { now, range: 'all', pricing: pricingMeta() })
 eq('scanned sessions', all.scannedSessions, 3)
 eq('all ranged sessions', all.stats.sessions, 3)
 eq('all requests', all.stats.requests, 6)
@@ -202,7 +213,13 @@ eq('heat cost sum equals total', all.heatmap.costNano.reduce((a, b) => a + b, 0)
 eq('models count', all.models.length, 2)
 eq('models sum equals stats', all.models.reduce((s, m) => s + m.costNano, 0), all.stats.costNano)
 eq('model provider kept separate', all.models.map((m) => m.provider + '/' + m.model).sort().join(','), 'other/deepseek-v4-pro,prov/deepseek-v4.1-flash')
-eq('pro model family classified', all.models.find((m) => m.provider === 'other').family, 'pro')
+eq('pro model resolved to official price column', all.models.find((m) => m.provider === 'other').pricingModel, 'deepseek-v4-pro')
+eq('flash model resolved to official price column', all.models.find((m) => m.provider === 'prov').pricingModel, 'deepseek-flash')
+eq('all synthetic samples are priced', all.stats.unpricedRequests, 0)
+eq('snapshot carries pricing metadata status', all.pricing.status, 'fresh')
+eq('snapshot carries official pricing models', all.pricing.models.map((m) => m.id).join(','), 'deepseek-flash,deepseek-v4-pro')
+eq('snapshot pricing fetchedAt', all.pricing.fetchedAt, bookTime)
+eq('snapshot pricing expiry', all.pricing.expiresAt, bookTime + 6 * 60 * 60 * 1000)
 eq('workspaces grouped by cwd', all.workspaces.length, 2)
 eq('alpha workspace sessions', all.workspaces.find((w) => w.name === 'alpha').sessions, 2)
 eq('workspaces sum equals total', all.workspaces.reduce((s, w) => s + w.costNano, 0), all.stats.costNano)
@@ -212,12 +229,12 @@ eq('origins sum equals total', all.origins.reduce((s, o) => s + o.costNano, 0), 
 eq('session default sort highest cost first', all.sessions[0].costNano >= all.sessions[1].costNano, true)
 check('sessions carry metadata', all.sessions.every((s) => typeof s.id === 'string' && typeof s.title === 'string' && typeof s.modelKey === 'string' && typeof s.createdAt === 'number'))
 
-const peakExpected = costNanoFor('deepseek-v4.1-flash', { input: 1_000_000, read: 0, write: 0, output: 1_000_000 }, bj('2026-12-17T10:00:00'))
-const offpeakExpected = costNanoFor('deepseek-v4.1-flash', { input: 1_000_000, read: 0, write: 0, output: 1_000_000 }, bj('2026-12-16T20:00:00'))
-eq('synthetic peak cost', all.stats.peakCostNano, peakExpected * 2 + costNanoFor('deepseek-v4-pro', { input: 500000, read: 0, write: 0, output: 1_000_000 }, bj('2026-12-17T10:30:00')))
-eq('synthetic offpeak cost', all.stats.offPeakCostNano, offpeakExpected * 2 + costNanoFor('deepseek-v4.1-flash', { input: 1_000_000, read: 1_000_000, write: 0, output: 0 }, bj('2026-12-16T20:30:00')))
+const peakExpected = costNanoFor('deepseek-v4.1-flash', { input: 1_000_000, read: 0, write: 0, output: 1_000_000 }, bj('2026-12-17T10:00:00'), priceBook)
+const offpeakExpected = costNanoFor('deepseek-v4.1-flash', { input: 1_000_000, read: 0, write: 0, output: 1_000_000 }, bj('2026-12-16T20:00:00'), priceBook)
+eq('synthetic peak cost', all.stats.peakCostNano, peakExpected * 2 + costNanoFor('deepseek-v4-pro', { input: 500000, read: 0, write: 0, output: 1_000_000 }, bj('2026-12-17T10:30:00'), priceBook))
+eq('synthetic offpeak cost', all.stats.offPeakCostNano, offpeakExpected * 2 + costNanoFor('deepseek-v4.1-flash', { input: 1_000_000, read: 1_000_000, write: 0, output: 0 }, bj('2026-12-16T20:30:00'), priceBook))
 
-const week = buildSnapshot(ledgers, { now, range: '7d' })
+const week = buildSnapshot(ledgers, { now, range: '7d', pricing: pricingMeta() })
 eq('7d window start', week.range.startDate + '..' + week.range.endDate, '2026-12-11..2026-12-17')
 eq('7d includes only last week', week.stats.requests, 4)
 eq('7d sessions active in week', week.stats.sessions, 3)
@@ -228,7 +245,7 @@ eq('7d model sum equals stats', week.models.reduce((s, m) => s + m.costNano, 0),
 eq('7d origins sum equals stats', week.origins.reduce((s, o) => s + o.costNano, 0), week.stats.costNano)
 eq('7d heat sum equals stats', week.heatmap.requests.reduce((a, b) => a + b, 0), week.stats.requests)
 
-const month = buildSnapshot(ledgers, { now, range: '30d' })
+const month = buildSnapshot(ledgers, { now, range: '30d', pricing: pricingMeta() })
 eq('30d window start', month.range.startDate + '..' + month.range.endDate, '2026-11-18..2026-12-17')
 eq('30d includes Nov 1? no', month.stats.requests, 5)
 eq('30d days length', month.days.length, 30)
@@ -236,7 +253,7 @@ eq('30d excludes Nov 1 sample', month.stats.tokens.totalTokens, 9_500_000)
 eq('30d sessions', month.stats.sessions, 3)
 eq('startsAt helper', rangeWindow('7d', now).startAt, bj('2026-12-11T00:00:00'))
 
-const todaySnap = buildSnapshot(ledgers, { now, range: 'today' })
+const todaySnap = buildSnapshot(ledgers, { now, range: 'today', pricing: pricingMeta() })
 eq('today window start', todaySnap.range.startDate + '..' + todaySnap.range.endDate, '2026-12-17..2026-12-17')
 eq('today range id', todaySnap.range.id, 'today')
 eq('today requests', todaySnap.stats.requests, 2)
@@ -255,7 +272,7 @@ eq('today model sum', todaySnap.models.reduce((s, m) => s + m.costNano, 0), toda
 eq('today origin sum', todaySnap.origins.reduce((s, o) => s + o.costNano, 0), todaySnap.stats.costNano)
 eq('startsAt today helper', rangeWindow('today', now).startAt, bj('2026-12-17T00:00:00'))
 
-const emptySnap = buildSnapshot(new Map(), { now, range: '30d', incomplete: true, failedSessions: 2 })
+const emptySnap = buildSnapshot(new Map(), { now, range: '30d', incomplete: true, failedSessions: 2, pricing: pricingMeta() })
 eq('empty request count', emptySnap.stats.requests, 0)
 eq('empty sessions', emptySnap.stats.sessions, 0)
 eq('empty days is empty', emptySnap.days.length, 0)
@@ -265,19 +282,19 @@ eq('failedSessions propagates', emptySnap.failedSessions, 2)
 // Range filtering is a closed window: future-dated samples do not leak into 7d/30d totals
 // while disappearing from days/heatmap; totals, days and heatmap stay in agreement.
 {
-  const timed = createLedger({ id: 'session-time-window', cwd: 'C:\\time', origin: 'user' })
+  const timed = createLedger({ id: 'session-time-window', cwd: 'C:\\time', origin: 'user' }, priceBook)
   applyEvent(timed, { type: 'assistant/message', seq: 0, time: bj('2026-12-16T10:00:00'), data: { turn: 1, step: 1, usage: { inputTokens: 1000, outputTokens: 500 } } })
   applyEvent(timed, { type: 'assistant/message', seq: 1, time: bj('2026-12-17T10:00:00'), data: { turn: 2, step: 1, usage: { inputTokens: 2000, outputTokens: 700 } } })
   applyEvent(timed, { type: 'assistant/message', seq: 2, time: bj('2026-12-20T10:00:00'), data: { turn: 3, step: 1, usage: { inputTokens: 9000, outputTokens: 9000 } } })
   for (const range of ['all', '30d', '7d']) {
-    const s = buildSnapshot(new Map([['session-time-window', timed]]), { now: bj('2026-12-17T23:00:00'), range })
+    const s = buildSnapshot(new Map([['session-time-window', timed]]), { now: bj('2026-12-17T23:00:00'), range, pricing: pricingMeta() })
     eq(`time window ${range} excludes future sample tokens`, s.stats.tokens.totalTokens, 4200)
     eq(`time window ${range} requests`, s.stats.requests, 2)
     eq(`time window ${range} days sum tokens`, s.days.reduce((a, d) => a + d.tokens, 0), s.stats.tokens.totalTokens)
     eq(`time window ${range} days sum cost`, s.days.reduce((a, d) => a + d.costNano, 0), s.stats.costNano)
     eq(`time window ${range} heat sum tokens`, s.heatmap.tokens.reduce((a, b) => a + b, 0), s.stats.tokens.totalTokens)
   }
-  const todayTimed = buildSnapshot(new Map([['session-time-window', timed]]), { now: bj('2026-12-17T23:00:00'), range: 'today' })
+  const todayTimed = buildSnapshot(new Map([['session-time-window', timed]]), { now: bj('2026-12-17T23:00:00'), range: 'today', pricing: pricingMeta() })
   eq('time window today excludes yesterday and future samples', todayTimed.stats.tokens.totalTokens, 2700)
   eq('time window today requests', todayTimed.stats.requests, 1)
   eq('time window today one day', todayTimed.days.length, 1)
@@ -288,11 +305,11 @@ eq('failedSessions propagates', emptySnap.failedSessions, 2)
 // Mixed-model sessions: membership for model-filter drilldown follows the samples that contributed,
 // and a trailing model selection without a new call does not relabel the session.
 {
-  const mixed = createLedger({ id: 'session-mixed', cwd: 'C:\\mixed', origin: 'user' })
+  const mixed = createLedger({ id: 'session-mixed', cwd: 'C:\\mixed', origin: 'user' }, priceBook)
   applyEvent(mixed, { type: 'assistant/message', seq: 0, time: bj('2026-12-17T10:00:00'), data: { turn: 1, step: 1, message: { source: { provider: 'prov-a', model: 'deepseek-v4.1-flash' } }, usage: { inputTokens: 1000, outputTokens: 1000, cacheReadTokens: 500 } } })
   applyEvent(mixed, { type: 'assistant/message', seq: 1, time: bj('2026-12-17T11:00:00'), data: { turn: 1, step: 2, message: { source: { provider: 'prov-b', model: 'deepseek-v4-pro' } }, usage: { inputTokens: 100, outputTokens: 1000 } } })
   applyEvent(mixed, { type: 'model/selection', seq: 2, time: bj('2026-12-17T11:30:00'), data: { provider: 'prov-c', model: 'selection-only-model' } })
-  const s = buildSnapshot(new Map([['session-mixed', mixed]]), { now: bj('2026-12-17T23:00:00'), range: 'all' })
+  const s = buildSnapshot(new Map([['session-mixed', mixed]]), { now: bj('2026-12-17T23:00:00'), range: 'all', pricing: pricingMeta() })
   const row = s.sessions[0]
   eq('mixed-model session listed once', s.sessions.length, 1)
   eq('mixed-model keys include both contributed routes', row.modelKeys.length, 2)
@@ -309,10 +326,47 @@ eq('failedSessions propagates', emptySnap.failedSessions, 2)
 }
 
 // An inherited prefix is excluded by the Host before folding; the pure ledger just folds supplied events.
-const inherited = createLedger({ id: 'child', origin: 'subagent' })
+const inherited = createLedger({ id: 'child', origin: 'subagent' }, priceBook)
 applyHeader(inherited, { cwd: 'C:\\x' })
 applyEvent(inherited, { type: 'assistant/message', seq: 10, time: bj('2026-12-17T10:00:00'), data: { turn: 1, step: 1, usage: { inputTokens: 1, outputTokens: 1 } } })
 eq('owned event applies normally', inherited.samples.length, 1)
+
+// Unknown models keep their tokens but are flagged unpriced instead of borrowing Flash rates.
+{
+  const unbook = new Map()
+  const unknownSession = createLedger({ id: 'session-unknown', cwd: 'C:\\work\\unknown', origin: 'user' }, priceBook)
+  applyEvent(unknownSession, { type: 'assistant/message', seq: 0, time: bj('2026-12-17T10:00:00'), data: { turn: 1, step: 1, message: { source: { provider: 'anthropic', model: 'claude-opus-pro' } }, usage: { inputTokens: 1000, outputTokens: 500, cacheReadTokens: 200, cacheWriteTokens: 100 } } })
+  const mixedSession = createLedger({ id: 'session-mixed-price', cwd: 'C:\\work\\mixedprice', origin: 'user' }, priceBook)
+  applyEvent(mixedSession, { type: 'assistant/message', seq: 0, time: bj('2026-12-17T10:00:00'), data: { turn: 1, step: 1, message: { source: { provider: 'prov', model: 'deepseek-v4.1-flash' } }, usage: { inputTokens: 100, outputTokens: 100 } } })
+  applyEvent(mixedSession, { type: 'assistant/message', seq: 1, time: bj('2026-12-17T10:05:00'), data: { turn: 1, step: 2, message: { source: { provider: 'anthropic', model: 'claude-opus-pro' } }, usage: { inputTokens: 500, outputTokens: 200, cacheReadTokens: 100, cacheWriteTokens: 50 } } })
+  unbook.set('session-unknown', unknownSession)
+  unbook.set('session-mixed-price', mixedSession)
+  const snap = buildSnapshot(unbook, { now, range: 'all', pricing: pricingMeta() })
+  const unknownRow = snap.sessions.find((s) => s.id === 'session-unknown')
+  const mixedRow = snap.sessions.find((s) => s.id === 'session-mixed-price')
+  const unknownModel = snap.models.find((m) => m.model === 'claude-opus-pro')
+  const flashCost = costNanoFor('deepseek-v4.1-flash', { input: 100, read: 0, write: 0, output: 100 }, bj('2026-12-17T10:00:00'), priceBook)
+  eq('unpriced sample tokens still counted', unknownRow.tokens.totalTokens, 1800)
+  eq('unpriced-only session cost is not Flash-priced', unknownRow.costNano, 0)
+  eq('unpriced-only session records requests', unknownRow.unpricedRequests, 1)
+  eq('unpriced-only session records tokens', unknownRow.unpricedTokens, 1800)
+  eq('unpriced-only session has no pricing model', unknownRow.pricingModel, null)
+  eq('mixed session cost includes only the priced model', mixedRow.costNano, flashCost)
+  eq('mixed session records unpriced request count', mixedRow.unpricedRequests, 1)
+  eq('mixed session records unpriced tokens', mixedRow.unpricedTokens, 850)
+  eq('mixed session primary pricing model is the priced model', mixedRow.pricingModel, 'deepseek-flash')
+  check('mixed session model list marks unknown model unpriced', mixedRow.models.some((m) => m.model === 'claude-opus-pro' && m.pricingModel === null))
+  eq('unknown model aggregate cost stays zero', unknownModel.costNano, 0)
+  eq('unknown model aggregate unpriced requests', unknownModel.unpricedRequests, 2)
+  eq('unknown model aggregate unpriced tokens', unknownModel.unpricedTokens, 2650)
+  eq('unknown model aggregate has no pricing model', unknownModel.pricingModel, null)
+  eq('snapshot unpriced request total', snap.stats.unpricedRequests, 2)
+  eq('snapshot unpriced token total', snap.stats.unpricedTokens, 2650)
+  eq('snapshot cost total excludes unpriced calls', snap.stats.costNano, flashCost)
+  eq('day includes unpriced requests', snap.days[0].unpricedRequests, 2)
+  eq('day includes unpriced tokens', snap.days[0].unpricedTokens, 2650)
+  eq('pricing metadata lists official models, not observed unknown model', snap.pricing.models.some((m) => m.id === 'claude-opus-pro'), false)
+}
 
 // real corpus invariants
 const root = path.join(process.env.DSH_HOME, 'sessions')
@@ -333,12 +387,12 @@ for (const file of files) {
   for (const line of text.split('\n')) if (line) { try { events.push(JSON.parse(line)) } catch {} }
   const header = events.find((e) => e.type === 'session')
   const id = header?.id || path.basename(path.dirname(file))
-  const l = createLedger(header)
+  const l = createLedger(header, priceBook)
   for (const ev of events) if (ev.type !== 'session') applyEvent(l, ev)
   realLedgers.set(id, l)
 }
 const realNow = Date.now()
-const realAll = buildSnapshot(realLedgers, { now: realNow, range: 'all' })
+const realAll = buildSnapshot(realLedgers, { now: realNow, range: 'all', pricing: pricingMeta() })
 check('real corpus has usage', realAll.stats.requests > 1000)
 eq('real all cost = bucket sum', Object.values(realAll.stats.costByBucket).reduce((a, b) => a + b, 0), realAll.stats.costNano)
 eq('real all peak+offpeak = total', realAll.stats.peakCostNano + realAll.stats.offPeakCostNano, realAll.stats.costNano)
@@ -358,9 +412,9 @@ eq('real all days length matches calendar span', realAll.days.length, Math.round
 eq('real scanned sessions', realAll.scannedSessions, files.length)
 check('real active days <= days length', realAll.stats.activeDays <= realAll.days.length)
 check('real dates are ascending', realAll.days.every((d, i) => i === 0 || realAll.days[i - 1].date < d.date))
-const realWeek = buildSnapshot(realLedgers, { now: realNow, range: '7d' })
-const realMonth = buildSnapshot(realLedgers, { now: realNow, range: '30d' })
-const realToday = buildSnapshot(realLedgers, { now: realNow, range: 'today' })
+const realWeek = buildSnapshot(realLedgers, { now: realNow, range: '7d', pricing: pricingMeta() })
+const realMonth = buildSnapshot(realLedgers, { now: realNow, range: '30d', pricing: pricingMeta() })
+const realToday = buildSnapshot(realLedgers, { now: realNow, range: 'today', pricing: pricingMeta() })
 eq('real 7d days length', realWeek.days.length, 7)
 eq('real 30d days length', realMonth.days.length, 30)
 eq('real today days length', realToday.days.length, realToday.stats.requests > 0 ? 1 : 0)

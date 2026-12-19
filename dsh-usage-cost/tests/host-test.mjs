@@ -1,7 +1,9 @@
 // Host-level tests: initial scan, inherited-prefix exclusion, live buffering/dedup,
 // range queries, authenticated route shape, and manual refresh rescanning.
+import fs from 'node:fs'
 import { apply, inject, SNAPSHOT_ROUTE } from '../index.js'
 import { costNanoFor } from '../ledger.js'
+import { createPricingService, parseDeepSeekPricingMarkdown } from '../pricing.js'
 
 let failures = 0
 let checks = 0
@@ -19,6 +21,32 @@ const msg = (seq, time, turn, step, provider, model, usage) => ({
   type: 'assistant/message', seq, time,
   data: { turn, step, message: { source: { provider, model } }, usage },
 })
+const pricingFixture = fs.readFileSync(new URL('./fixtures/deepseek-pricing.md', import.meta.url), 'utf8')
+const priceBook = parseDeepSeekPricingMarkdown(pricingFixture, { fetchedAt: now })
+
+function makePricing(initial = {}) {
+  let fetchCalls = 0
+  let failing = Boolean(initial.failing)
+  let payload = initial.payload || pricingFixture
+  const pricing = createPricingService({
+    cachePath: null,
+    logger: { warn() {} },
+    fetchImpl: async () => {
+      fetchCalls++
+      if (failing) throw new Error('simulated pricing network failure')
+      return {
+        ok: true, status: 200, headers: { get: () => null },
+        async text() { return payload },
+      }
+    },
+  })
+  return {
+    pricing,
+    fetchCalls: () => fetchCalls,
+    setFailing(value) { failing = Boolean(value) },
+    setPayload(value) { payload = value },
+  }
+}
 
 function makeContext(entries) {
   const corpus = new Map(entries.map((e) => [e.header.id, e]))
@@ -107,10 +135,11 @@ const baseEntries = () => [
 // baseline scan
 {
   const c = makeContext(baseEntries())
+  const price = makePricing()
   check('inject declares webServer + sessionQuery', Array.isArray(inject) && inject.includes('webServer') && inject.includes('sessionQuery'))
-  apply(c.ctx)
+  apply(c.ctx, { pricing: price.pricing })
   await Promise.resolve()
-  check('one route effect registered', c.state.effects === 1)
+  check('route and pricing disposal effects registered', c.state.effects === 2)
   check('exact snapshot route registered', c.state.route && c.state.route.path === SNAPSHOT_ROUTE && c.state.route.kind === 'exact')
   check('route keeps default authenticated policy', c.state.route && c.state.route.auth === undefined)
   check('session/event listener registered', typeof c.state.listener === 'function')
@@ -122,7 +151,7 @@ const baseEntries = () => [
   eq('content-length matches body', Number(res.headers['Content-Length']), Buffer.byteLength(res.body))
   const snap = res.json
   check('snapshot ok', snap.ok === true)
-  eq('snapshot version', snap.snapshotVersion, 2)
+  eq('snapshot version', snap.snapshotVersion, 3)
   eq('scanned all sessions', snap.scannedSessions, 3)
   eq('counted sessions', snap.stats.sessions, 3)
   eq('incomplete false', snap.incomplete, false)
@@ -152,7 +181,12 @@ const baseEntries = () => [
   eq('all range id', snap.range.id, 'all')
   eq('7d range id', week.range.id, '7d')
   check('7d cost < all cost', week.stats.costNano < snap.stats.costNano)
-  check('snapshot includes pricing rates', snap.pricing && snap.pricing.rates && snap.pricing.rates.flash)
+  check('snapshot includes fetched official pricing', snap.pricing && snap.pricing.status === 'fresh' && snap.pricing.models.map((m) => m.id).join(',') === 'deepseek-flash,deepseek-v4-pro')
+  eq('pricing fetched once for initial and subsequent ranges', price.fetchCalls(), 1)
+  eq('snapshot pricing checked date', snap.pricing.checkedAt, dayKey(now))
+  check('snapshot pricing has fetched/expiry times', Number.isFinite(snap.pricing.fetchedAt) && snap.pricing.expiresAt - snap.pricing.fetchedAt === 6 * 60 * 60 * 1000)
+  eq('official model names resolved for observed usage', snap.models[0].pricingModel, 'deepseek-flash')
+  eq('priced usage has no unpriced calls', snap.stats.unpricedRequests, 0)
   check('snapshot day labels use Beijing date', snap.days.at(-1).date === dayKey(now) || snap.days.at(-1).date === day(0))
 
   const head = await c.call('HEAD', SNAPSHOT_ROUTE)
@@ -216,7 +250,7 @@ eq('invalid range allowed list', bad.json.allowed.join(','), 'all,30d,7d,today')
   const entries = baseEntries()
   const c = makeContext(entries)
   c.state.failReads.add('session-b')
-  apply(c.ctx)
+  apply(c.ctx, { pricing: makePricing().pricing })
   const snap = (await c.getJson('all')).json
   eq('partial failure still returns ok', snap.ok, true)
   eq('partial failure incomplete flag', snap.incomplete, true)
@@ -231,7 +265,7 @@ eq('invalid range allowed list', bad.json.allowed.join(','), 'all,30d,7d,today')
 {
   const c = makeContext(baseEntries())
   c.state.listError = new Error('listing unavailable')
-  apply(c.ctx)
+  apply(c.ctx, { pricing: makePricing().pricing })
   const snap = (await c.getJson('all')).json
   eq('list failure returns ok + incomplete', snap.incomplete, true)
   eq('list failure no counted sessions', snap.stats.sessions, 0)
@@ -249,7 +283,7 @@ eq('invalid range allowed list', bad.json.allowed.join(','), 'all,30d,7d,today')
   const entries = baseEntries()
   const c = makeContext(entries)
   c.state.failReads.add('session-a')
-  apply(c.ctx)
+  apply(c.ctx, { pricing: makePricing().pricing })
   const initial = (await c.getJson('all')).json
   eq('initial partial scan has warning', initial.incomplete, true)
   eq('unreadable session is absent from initial snapshot', initial.sessions.some((s) => s.id === 'session-a'), false)
@@ -271,7 +305,7 @@ eq('invalid range allowed list', bad.json.allowed.join(','), 'all,30d,7d,today')
   let release
   const gate = new Promise((resolve) => { release = resolve })
   c.state.readGate = async (id) => { if (id === 'session-a') await gate }
-  apply(c.ctx)
+  apply(c.ctx, { pricing: makePricing().pricing })
   await Promise.resolve()
   await Promise.resolve()
   const liveEvent = msg(4, days(1) + 1000, 3, 1, 'opencode-go', flash, { inputTokens: 111111, outputTokens: 222222 })
@@ -297,16 +331,16 @@ eq('invalid range allowed list', bad.json.allowed.join(','), 'all,30d,7d,today')
     inheritedEventCount: 3,
     events,
   }])
-  apply(c.ctx)
+  apply(c.ctx, { pricing: makePricing().pricing })
   const snap = (await c.getJson('all')).json
   const child = snap.sessions.find((s) => s.id === 'session-fork-meta')
   check('forked child exists', Boolean(child))
   eq('inherited title is retained when child never renames', child.title, 'Inherited title')
   eq('inherited route is retained when child has no own header', child.model, 'deepseek-v4-pro')
   eq('inherited provider is retained', child.provider, 'inherited-provider')
-  eq('model family from inherited route is pro', snap.models[0].family, 'pro')
+eq('inherited route resolves to official pro pricing', snap.models[0].pricingModel, 'deepseek-v4-pro')
   eq('inherited usage is excluded from child tokens', child.tokens.totalTokens, 2000)
-  eq('first owned attempt is priced with inherited Pro rates', child.costNano, costNanoFor('deepseek-v4-pro', { input: 1000, read: 0, write: 0, output: 1000 }, hours(1)))
+eq('first owned attempt is priced with inherited Pro rates', child.costNano, costNanoFor('deepseek-v4-pro', { input: 1000, read: 0, write: 0, output: 1000 }, hours(1), priceBook))
   check('child marked inheritedExcluded', child.inheritedExcluded === true)
 }
 
@@ -327,14 +361,14 @@ eq('invalid range allowed list', bad.json.allowed.join(','), 'all,30d,7d,today')
       events: [msg(0, days(40), 1, 1, 'opencode-go', flash, { inputTokens: 7000, outputTokens: 700 })],
     },
   ])
-  apply(c.ctx)
+  apply(c.ctx, { pricing: makePricing().pricing })
   const today = (await c.getJson('today')).json
   eq('today range id', today.range.id, 'today')
   eq('today window is one Beijing date', today.range.startDate + '..' + today.range.endDate, day(0) + '..' + day(0))
   eq('today range requests', today.stats.requests, 1)
   eq('today range sessions', today.stats.sessions, 1)
   eq('today range tokens', today.stats.tokens.totalTokens, 1100)
-  eq('today range cost', today.stats.costNano, costNanoFor(flash, { input: 1000, read: 0, write: 0, output: 100 }, todaySampleTime))
+eq('today range cost', today.stats.costNano, costNanoFor(flash, { input: 1000, read: 0, write: 0, output: 100 }, todaySampleTime, priceBook))
   eq('today range days length', today.days.length, 1)
   eq('today range single day date', today.days[0].date, day(0))
   eq('today range day tokens', today.days[0].tokens, today.stats.tokens.totalTokens)
@@ -345,6 +379,63 @@ eq('invalid range allowed list', bad.json.allowed.join(','), 'all,30d,7d,today')
   eq('7d has more requests than today', week.stats.requests, 2)
   const all = (await c.getJson('all')).json
   eq('all also includes older session', all.stats.tokens.totalTokens, 1100 + 5500 + 7700)
+}
+
+// Manual refresh re-fetches official prices; changed rates reprice the rebuilt ledgers.
+{
+  const c = makeContext(baseEntries())
+  const price = makePricing()
+  apply(c.ctx, { pricing: price.pricing })
+  const first = (await c.getJson('all')).json
+  eq('initial snapshot fetches official prices once', price.fetchCalls(), 1)
+  eq('first snapshot uses flash official column', first.models[0].pricingModel, 'deepseek-flash')
+  const oldPeak = '| 价格(2) | 百万tokens输入 / （缓存未命中） | 高峰时段 | 2元 | 9.0元 |'
+  const oldOffPeak = '| 价格(2) | 百万tokens输入 / （缓存未命中） | 空闲时段 | 1元 | 4.5元 |'
+  check('fixture rows present for price change', pricingFixture.includes(oldPeak) && pricingFixture.includes(oldOffPeak))
+  price.setPayload(
+    pricingFixture
+      .replace(oldPeak, '| 价格(2) | 百万tokens输入 / （缓存未命中） | 高峰时段 | 3元 | 9.0元 |')
+      .replace(oldOffPeak, '| 价格(2) | 百万tokens输入 / （缓存未命中） | 空闲时段 | 2元 | 4.5元 |'),
+  )
+  const refreshed = (await c.getJson('all', true)).json
+  eq('manual refresh re-fetches official prices', price.fetchCalls(), 2)
+  check('changed official input prices reprice ledger totals', refreshed.stats.costNano > first.stats.costNano, `${first.stats.costNano} -> ${refreshed.stats.costNano}`)
+  eq('manual refresh pricing remains fresh', refreshed.pricing.status, 'fresh')
+  const unchanged = (await c.getJson('all')).json
+  eq('normal request reuses fresh price cache', price.fetchCalls(), 2)
+  eq('cached refresh keeps repriced totals', unchanged.stats.costNano, refreshed.stats.costNano)
+
+  price.setFailing(true)
+  const failed = (await c.getJson('all', true)).json
+  eq('failed manual price refresh still attempts fetch', price.fetchCalls(), 3)
+  eq('failed manual refresh keeps price book usable', failed.pricing.status, 'fresh')
+  eq('failed manual refresh is flagged', failed.pricing.refreshError, true)
+  eq('failed manual refresh keeps previous prices', failed.stats.costNano, refreshed.stats.costNano)
+  price.setFailing(false)
+}
+
+// Unknown model names are counted as unpriced, never guessed at Flash rates.
+{
+  const entries = baseEntries()
+  entries.push({
+    header: { id: 'session-unknown-model', createdAt: days(2), cwd: 'C:\\work\\unknown', origin: 'user', version: 4 },
+    events: [msg(0, days(1), 1, 1, 'anthropic', 'claude-opus-pro', { inputTokens: 1000, outputTokens: 500 })],
+  })
+  const c = makeContext(entries)
+  apply(c.ctx, { pricing: makePricing().pricing })
+  const snap = (await c.getJson('all')).json
+  const unknown = snap.sessions.find((s) => s.id === 'session-unknown-model')
+  const unknownModel = snap.models.find((m) => m.model === 'claude-opus-pro')
+  eq('unknown model session tokens retained', unknown.tokens.totalTokens, 1500)
+  eq('unknown model session cost is zero', unknown.costNano, 0)
+  eq('unknown model session unpriced requests', unknown.unpricedRequests, 1)
+  eq('unknown model session unpriced tokens', unknown.unpricedTokens, 1500)
+  eq('unknown model aggregate pricing id', unknownModel.pricingModel, null)
+  eq('unknown model aggregate unpriced requests', unknownModel.unpricedRequests, 1)
+  eq('snapshot unpriced request total', snap.stats.unpricedRequests, 1)
+  eq('snapshot unpriced token total', snap.stats.unpricedTokens, 1500)
+  eq('priced cost excludes unknown model', snap.stats.costNano, snap.sessions.filter((s) => s.id !== 'session-unknown-model').reduce((sum, s) => sum + s.costNano, 0))
+  check('priced models still carry official pricing ids', snap.models.some((m) => m.pricingModel === 'deepseek-flash'))
 }
 
 console.log(`host checks: ${checks - failures}/${checks} passed`)
