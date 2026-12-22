@@ -151,7 +151,7 @@ const baseEntries = () => [
   eq('content-length matches body', Number(res.headers['Content-Length']), Buffer.byteLength(res.body))
   const snap = res.json
   check('snapshot ok', snap.ok === true)
-  eq('snapshot version', snap.snapshotVersion, 3)
+  eq('snapshot version', snap.snapshotVersion, 4)
   eq('scanned all sessions', snap.scannedSessions, 3)
   eq('counted sessions', snap.stats.sessions, 3)
   eq('incomplete false', snap.incomplete, false)
@@ -187,6 +187,9 @@ const baseEntries = () => [
   check('snapshot pricing has fetched/expiry times', Number.isFinite(snap.pricing.fetchedAt) && snap.pricing.expiresAt - snap.pricing.fetchedAt === 6 * 60 * 60 * 1000)
   eq('official model names resolved for observed usage', snap.models[0].pricingModel, 'deepseek-flash')
   eq('priced usage has no unpriced calls', snap.stats.unpricedRequests, 0)
+  eq('hourly has 24 buckets', snap.hourly.length, 24)
+  eq('hourly sum tokens equals stats', snap.hourly.reduce((s, h) => s + h.tokens, 0), snap.stats.tokens.totalTokens)
+  eq('hourly sum requests equals stats', snap.hourly.reduce((s, h) => s + h.requests, 0), snap.stats.requests)
   check('snapshot day labels use Beijing date', snap.days.at(-1).date === dayKey(now) || snap.days.at(-1).date === day(0))
 
   const head = await c.call('HEAD', SNAPSHOT_ROUTE)
@@ -374,6 +377,14 @@ eq('today range cost', today.stats.costNano, costNanoFor(flash, { input: 1000, r
   eq('today range day tokens', today.days[0].tokens, today.stats.tokens.totalTokens)
   eq('today model sum', today.models.reduce((s, m) => s + m.costNano, 0), today.stats.costNano)
   eq('today origin sum', today.origins.reduce((s, o) => s + o.costNano, 0), today.stats.costNano)
+  const todayHour = new Date(todaySampleTime + 8 * 60 * 60 * 1000).getUTCHours()
+  eq('today hourly has 24 buckets', today.hourly.length, 24)
+  eq('today hourly sample hour requests', today.hourly[todayHour].requests, 1)
+  eq('today hourly sample hour tokens', today.hourly[todayHour].tokens, 1100)
+  eq('today hourly sample hour cost', today.hourly[todayHour].costNano, today.stats.costNano)
+  eq('today hourly sample hour sessions', today.hourly[todayHour].sessions, 1)
+  eq('today hourly sum requests equals today stats', today.hourly.reduce((s, h) => s + h.requests, 0), today.stats.requests)
+  eq('today hourly sample hour date', today.hourly[todayHour].date, day(0))
   const week = (await c.getJson('7d')).json
   eq('7d includes yesterday plus today only', week.stats.tokens.totalTokens, 1100 + 5500)
   eq('7d has more requests than today', week.stats.requests, 2)

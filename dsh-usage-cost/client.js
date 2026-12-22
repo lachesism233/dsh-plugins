@@ -61,6 +61,7 @@ window.__ModuleLoader__.load({
       'insight.peakSlotSub': '按北京时间归桶',
       'chart.title': '花费趋势',
       'chart.sub': '按北京时间自然日汇总；悬停查看单日明细',
+      'chart.subHour': '今日按北京时间逐小时汇总；悬停查看该小时明细',
       'chart.metricAria': '趋势指标',
       'chart.cost': '费用',
       'chart.tokens': 'Token',
@@ -71,6 +72,9 @@ window.__ModuleLoader__.load({
       'chart.barAria': '{date}：费用 {cost}，{tokens} tokens，{requests} 次调用',
       'chart.avgDay': '自然日日均 {value} · {days} 天（含无用量日）',
       'chart.peakDay': '单日最高 {date} · {value}',
+      'chart.ariaHour': '今日{metric}小时柱状图，共 24 小时',
+      'chart.avgHour': '小时均 {value} · 24 小时（含无用量时段）',
+      'chart.peakHour': '峰值时段 {hour} · {value}',
       'chart.empty': '当前范围没有可绘制的数据',
       'mix.title': '构成拆解',
       'mix.sub': '钱花在哪儿，token 又花在哪儿',
@@ -277,6 +281,7 @@ window.__ModuleLoader__.load({
       'insight.peakSlotSub': 'Beijing-time buckets',
       'chart.title': 'Spend trend',
       'chart.sub': 'Daily totals in Beijing time; hover for a day’s details',
+      'chart.subHour': 'Today in Beijing hours; hover for an hour’s details',
       'chart.metricAria': 'Trend metric',
       'chart.cost': 'Cost',
       'chart.tokens': 'Tokens',
@@ -287,6 +292,9 @@ window.__ModuleLoader__.load({
       'chart.barAria': '{date}: cost {cost}, {tokens} tokens, {requests} calls',
       'chart.avgDay': 'Calendar-day average {value} · {days} days (incl. zero days)',
       'chart.peakDay': 'Best day {date} · {value}',
+      'chart.ariaHour': 'Today {metric} hourly bar chart, 24 hours',
+      'chart.avgHour': 'Hourly average {value} · 24 hours (incl. zero hours)',
+      'chart.peakHour': 'Peak hour {hour} · {value}',
       'chart.empty': 'Nothing to plot in this range',
       'mix.title': 'Where it goes',
       'mix.sub': 'Where the money went, and where the tokens went',
@@ -568,6 +576,11 @@ window.__ModuleLoader__.load({
 
     function shortDay(date) {
       return typeof date === 'string' ? date.slice(5) : '—'
+    }
+
+    function hourRangeLabel(hour) {
+      const start = Number(hour) || 0
+      return pad2(start) + ':00–' + (start === 23 ? '24:00' : pad2(start + 1) + ':00')
     }
 
     function weekdayOfDate(date) {
@@ -876,6 +889,32 @@ window.__ModuleLoader__.load({
     const DISPLAY_PREFS_KEY = 'dsh.localUsageCost.sidebarDisplay.v1'
     const DEFAULT_DISPLAY_PREFS = Object.freeze({ metric: 'cost', range: 'all', from: '', to: '' })
     const DISPLAY_RANGES = ['all', '30d', '7d', 'today', 'custom']
+    const DASHBOARD_RANGE_KEY = 'dsh.localUsageCost.dashboardRange.v1'
+
+    function localStorageScope() {
+      try {
+        const scope = typeof window !== 'undefined' ? window : globalThis
+        return scope && scope.localStorage ? scope.localStorage : null
+      } catch {
+        return null
+      }
+    }
+
+    function loadDashboardRange() {
+      try {
+        const saved = localStorageScope()?.getItem(DASHBOARD_RANGE_KEY)
+        return RANGES.includes(saved) ? saved : 'all'
+      } catch {
+        return 'all'
+      }
+    }
+
+    function saveDashboardRange(range) {
+      if (!RANGES.includes(range)) return
+      try {
+        localStorageScope()?.setItem(DASHBOARD_RANGE_KEY, range)
+      } catch {}
+    }
 
     function isIsoDate(value) {
       if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
@@ -909,11 +948,7 @@ window.__ModuleLoader__.load({
     }
 
     function createDisplayPrefsStore() {
-      let storage = null
-      try {
-        const scope = typeof window !== 'undefined' ? window : globalThis
-        if (scope && scope.localStorage) storage = scope.localStorage
-      } catch {}
+      const storage = localStorageScope()
       let state = { ...DEFAULT_DISPLAY_PREFS }
       try {
         if (storage && typeof storage.getItem === 'function') {
@@ -1498,23 +1533,37 @@ window.__ModuleLoader__.load({
     function TrendCard(props) {
       const { snap, t } = props
       const [metric, setMetric] = useState('cost')
-      const [hoverDate, setHoverDate] = useState(null)
-      const [pinnedDate, setPinnedDate] = useState(null)
-      const days = snap.days || []
-      const valueOf = (day) => metric === 'cost' ? day.costNano : day.tokens
-      const values = days.map(valueOf)
+      const [hoverKey, setHoverKey] = useState(null)
+      const [pinnedKey, setPinnedKey] = useState(null)
+      const isHourly = Boolean(snap.range && snap.range.id === 'today' && Array.isArray(snap.hourly) && snap.hourly.length > 0)
+      const points = isHourly
+        ? snap.hourly.map((entry) => ({
+          ...entry,
+          key: 'hour:' + entry.hour,
+          date: snap.range.endDate,
+          label: hourRangeLabel(entry.hour),
+          xLabel: pad2(entry.hour) + ':00',
+        }))
+        : (snap.days || []).map((entry) => ({
+          ...entry,
+          key: 'day:' + entry.date,
+          label: shortDay(entry.date),
+          xLabel: shortDay(entry.date),
+        }))
+      const valueOf = (point) => metric === 'cost' ? point.costNano : point.tokens
+      const values = points.map(valueOf)
       const max = Math.max(1, ...values)
       const totalMetric = metric === 'cost' ? snap.stats.costNano : snap.stats.tokens.totalTokens
       let peak = null
-      for (const day of days) {
-        if (peak === null || valueOf(day) > valueOf(peak)) peak = day
+      for (const point of points) {
+        if (peak === null || valueOf(point) > valueOf(peak)) peak = point
       }
       const peakAmount = peak === null ? 0 : valueOf(peak)
-      const hovered = hoverDate === null ? null : days.find((day) => day.date === hoverDate) || null
-      const pinned = pinnedDate === null ? null : days.find((day) => day.date === pinnedDate) || null
-      const readoutDay = hovered || pinned || peak || (days.length > 0 ? days[days.length - 1] : null)
+      const hovered = hoverKey === null ? null : points.find((point) => point.key === hoverKey) || null
+      const pinned = pinnedKey === null ? null : points.find((point) => point.key === pinnedKey) || null
+      const readoutPoint = hovered || pinned || peak || (points.length > 0 ? points[points.length - 1] : null)
       const ticks = [1, 0.75, 0.5, 0.25, 0]
-      const step = Math.max(1, Math.ceil(days.length / 8))
+      const step = isHourly ? 3 : Math.max(1, Math.ceil(points.length / 8))
       const metricLabel = metric === 'cost' ? t('chart.cost') : t('chart.tokens')
       const formatTick = (ratio) => {
         const raw = max * ratio
@@ -1527,18 +1576,18 @@ window.__ModuleLoader__.load({
         }
         return formatCompactTokens(raw)
       }
-      const avg = days.length > 0 ? totalMetric / days.length : 0
+      const avg = points.length > 0 ? totalMetric / points.length : 0
       const metricText = (value) => metric === 'cost' ? formatCost(value) : formatCompactTokens(value) + ' tok'
 
       const head = h(CardHead, {
-        id: 'luc-trend-title', title: t('chart.title'), sub: t('chart.sub'),
+        id: 'luc-trend-title', title: t('chart.title'), sub: isHourly ? t('chart.subHour') : t('chart.sub'),
         side: h(Segmented, {
           small: true, ariaLabel: t('chart.metricAria'), value: metric, onChange: setMetric,
           options: [{ id: 'cost', label: t('chart.cost') }, { id: 'tokens', label: t('chart.tokens') }],
         }),
       })
 
-      if (!days.length || peak === null || peakAmount <= 0) {
+      if (!points.length || peak === null || peakAmount <= 0) {
         return h('section', { className: 'luc-card luc-trend-card', 'aria-labelledby': 'luc-trend-title' },
           head,
           h(EmptyBlock, { title: t('chart.empty') }))
@@ -1547,19 +1596,20 @@ window.__ModuleLoader__.load({
       let readoutPrefix = ''
       if (!hovered) {
         if (pinned) readoutPrefix = t('chart.pinned') + ' · '
-        else if (peak && readoutDay && readoutDay.date === peak.date) readoutPrefix = t('chart.peak') + ' · '
+        else if (peak && readoutPoint && readoutPoint.key === peak.key) readoutPrefix = t('chart.peak') + ' · '
       }
 
-      const readout = readoutDay
+      const readout = readoutPoint
         ? h('div', { className: 'luc-readout-main' },
           h('span', { className: 'luc-readout-date' },
             readoutPrefix,
-            readoutDay.date, ' ', t(WEEKDAY_KEYS[weekdayOfDate(readoutDay.date)])),
+            readoutPoint.date, ' ', t(WEEKDAY_KEYS[weekdayOfDate(readoutPoint.date)]),
+            isHourly ? ' · ' + readoutPoint.label : ''),
           h('span', { className: 'luc-readout-items' },
-            h('span', { className: 'luc-readout-item' }, h('strong', null, entryCostText(readoutDay)), ' ', t('chart.cost')),
-            h('span', { className: 'luc-readout-item' }, h('strong', null, formatCompactTokens(readoutDay.tokens)), ' tok'),
-            h('span', { className: 'luc-readout-item' }, h('strong', null, formatExact(readoutDay.requests)), ' ', t('unit.calls')),
-            h('span', { className: 'luc-readout-item' }, h('strong', null, formatExact(readoutDay.sessions)), ' ', t('unit.sessions'))))
+            h('span', { className: 'luc-readout-item' }, h('strong', null, entryCostText(readoutPoint)), ' ', t('chart.cost')),
+            h('span', { className: 'luc-readout-item' }, h('strong', null, formatCompactTokens(readoutPoint.tokens)), ' tok'),
+            h('span', { className: 'luc-readout-item' }, h('strong', null, formatExact(readoutPoint.requests)), ' ', t('unit.calls')),
+            h('span', { className: 'luc-readout-item' }, h('strong', null, formatExact(readoutPoint.sessions)), ' ', t('unit.sessions'))))
         : null
 
       const yAxis = h('div', { className: 'luc-chart-yaxis', 'aria-hidden': true },
@@ -1572,30 +1622,34 @@ window.__ModuleLoader__.load({
           key: ratio, className: 'luc-gridline', style: { bottom: (ratio * 100) + '%' },
         })))
 
-      const bars = days.map((day, index) => {
-        const value = valueOf(day)
+      const bars = points.map((point, index) => {
+        const value = valueOf(point)
         const pct = max > 0 ? Math.max(0, value / max * 100) : 0
-        const highlighted = readoutDay && day.date === readoutDay.date
-        const isPinned = pinned !== null && pinned.date === day.date
+        const highlighted = readoutPoint && point.key === readoutPoint.key
+        const isPinned = pinned !== null && pinned.key === point.key
         const aria = t('chart.barAria', {
-          date: day.date, cost: entryCostText(day),
-          tokens: formatExact(day.tokens), requests: String(day.requests),
+          date: isHourly ? point.date + ' ' + point.label : point.date,
+          cost: entryCostText(point),
+          tokens: formatExact(point.tokens), requests: String(point.requests),
         })
         const togglePin = () => {
-          setPinnedDate((previous) => previous === day.date ? null : day.date)
+          setPinnedKey((previous) => previous === point.key ? null : point.key)
         }
+        const barData = { 'data-date': isHourly ? undefined : point.date, 'data-hour': isHourly ? String(point.hour) : undefined }
+        const showLabel = index === 0 || index === points.length - 1 || (index % step === 0 && points.length - 1 - index >= step)
         return h('div', {
-          key: day.date,
+          key: point.key,
+          ...barData,
           className: cx('luc-bar-col', highlighted && 'luc-bar-col-active'),
           role: 'button',
           tabIndex: 0,
           'aria-pressed': isPinned ? 'true' : 'false',
           'aria-label': aria,
           title: aria,
-          onMouseEnter: () => setHoverDate(day.date),
-          onMouseLeave: () => setHoverDate(null),
-          onFocus: () => setHoverDate(day.date),
-          onBlur: () => setHoverDate(null),
+          onMouseEnter: () => setHoverKey(point.key),
+          onMouseLeave: () => setHoverKey(null),
+          onFocus: () => setHoverKey(point.key),
+          onBlur: () => setHoverKey(null),
           onClick: togglePin,
           onKeyDown: (event) => {
             if (event.key === 'Enter' || event.key === ' ') {
@@ -1603,7 +1657,6 @@ window.__ModuleLoader__.load({
               togglePin()
             }
           },
-          'data-date': day.date,
         },
         h('div', { className: 'luc-bar-track' },
           h('div', {
@@ -1611,36 +1664,43 @@ window.__ModuleLoader__.load({
             style: { height: pct + '%' },
             'aria-hidden': true,
           })),
-        (index === 0 || index === days.length - 1 || (index % step === 0 && days.length - 1 - index >= step))
+        showLabel
           ? h('span', {
-            className: cx('luc-bar-label', index === 0 && 'luc-bar-label-first', index === days.length - 1 && 'luc-bar-label-last'),
-          }, shortDay(day.date))
+            className: cx('luc-bar-label', index === 0 && 'luc-bar-label-first', index === points.length - 1 && 'luc-bar-label-last'),
+          }, point.xLabel)
           : null)
       })
 
       const plot = h('div', {
         className: 'luc-chart-plot', role: 'group',
-        'aria-label': t('chart.aria', { metric: metricLabel, n: String(days.length) }),
+        'aria-label': isHourly
+          ? t('chart.ariaHour', { metric: metricLabel })
+          : t('chart.aria', { metric: metricLabel, n: String(points.length) }),
       },
       yAxis,
       h('div', { className: 'luc-chart-area' },
         gridlines,
         h('div', {
           className: 'luc-bars',
-          style: { gridTemplateColumns: 'repeat(' + days.length + ', minmax(0, 1fr))' },
+          style: { gridTemplateColumns: 'repeat(' + points.length + ', minmax(0, 1fr))' },
         }, bars)))
 
       const scroller = h('div', { className: 'luc-chart-scroller' },
-        h('div', { className: 'luc-chart-inner', style: { minWidth: Math.max(480, days.length * 8) + 'px' } }, plot))
+        h('div', { className: 'luc-chart-inner', style: { minWidth: Math.max(480, points.length * 8) + 'px' } }, plot))
 
       const avgText = metric === 'cost'
         ? costText(avg, snap.stats.requests, snap.stats.unpricedRequests)
         : metricText(avg)
       const peakText = metric === 'cost' ? entryCostText(peak) : metricText(peakAmount)
-      const footer = h('div', { className: 'luc-chart-footer' },
-        h('span', null, t('chart.avgDay', { value: avgText, days: String(days.length) })),
-        h('span', { className: 'luc-chart-footer-sep', 'aria-hidden': true }),
-        h('span', null, t('chart.peakDay', { date: peak.date, value: peakText })))
+      const footer = isHourly
+        ? h('div', { className: 'luc-chart-footer' },
+          h('span', null, t('chart.avgHour', { value: avgText })),
+          h('span', { className: 'luc-chart-footer-sep', 'aria-hidden': true }),
+          h('span', null, t('chart.peakHour', { hour: peak.label, value: peakText })))
+        : h('div', { className: 'luc-chart-footer' },
+          h('span', null, t('chart.avgDay', { value: avgText, days: String(points.length) })),
+          h('span', { className: 'luc-chart-footer-sep', 'aria-hidden': true }),
+          h('span', null, t('chart.peakDay', { date: peak.date, value: peakText })))
 
       return h('section', { className: 'luc-card luc-trend-card', 'aria-labelledby': 'luc-trend-title' },
         head,
@@ -1648,6 +1708,7 @@ window.__ModuleLoader__.load({
         scroller,
         footer)
     }
+
 
     function CompositionCard(props) {
       const { snap, t } = props
@@ -2209,7 +2270,7 @@ window.__ModuleLoader__.load({
     function UsageDashboard(props) {
       const t = makeTranslator(props.t)
       const { store, openSession, prefs } = props
-      const [range, setRange] = useState('all')
+      const [range, setRangeState] = useState(() => loadDashboardRange())
       const state = useUsageSnapshot(store, range)
       const snap = state.snap
       const [query, setQuery] = useState('')
@@ -2217,6 +2278,12 @@ window.__ModuleLoader__.load({
       const [sort, setSort] = useState({ key: 'costNano', dir: 'desc' })
       const [expandedId, setExpandedId] = useState(null)
       const tableRef = useRef(null)
+
+      function setRange(next) {
+        if (!RANGES.includes(next)) return
+        setRangeState(next)
+        saveDashboardRange(next)
+      }
 
       useEffect(() => {
         setFilter(null)

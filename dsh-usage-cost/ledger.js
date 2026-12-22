@@ -434,6 +434,13 @@ export function buildSnapshot(ledgers, options = {}) {
   const heatCostNano = new Array(168).fill(0)
   const heatTokens = new Array(168).fill(0)
   const heatRequests = new Array(168).fill(0)
+  const hourCostNano = new Array(24).fill(0)
+  const hourTokens = new Array(24).fill(0)
+  const hourRequests = new Array(24).fill(0)
+  const hourSavedNano = new Array(24).fill(0)
+  const hourUnpricedRequests = new Array(24).fill(0)
+  const hourUnpricedTokens = new Array(24).fill(0)
+  const hourSessions = Array.from({ length: 24 }, () => new Set())
   const sessions = []
 
   for (const [id, ledger] of ledgers) {
@@ -534,6 +541,15 @@ export function buildSnapshot(ledgers, options = {}) {
         heatCostNano[cell] += sample.costNano
         heatTokens[cell] += sample.tokens.totalTokens
         heatRequests[cell] += 1
+        hourCostNano[hour] += sample.costNano
+        hourTokens[hour] += sample.tokens.totalTokens
+        hourRequests[hour] += 1
+        hourSavedNano[hour] += sample.savedNano
+        if (!sample.priced) {
+          hourUnpricedRequests[hour] += 1
+          hourUnpricedTokens[hour] += sample.tokens.totalTokens
+        }
+        hourSessions[hour].add(id)
       }
     }
 
@@ -624,10 +640,21 @@ export function buildSnapshot(ledgers, options = {}) {
       })
     }
   }
+  const hourly = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    date: range === 'today' ? endDate : null,
+    costNano: hourCostNano[hour],
+    tokens: hourTokens[hour],
+    requests: hourRequests[hour],
+    savedNano: hourSavedNano[hour],
+    unpricedRequests: hourUnpricedRequests[hour],
+    unpricedTokens: hourUnpricedTokens[hour],
+    sessions: hourSessions[hour].size,
+  }))
 
   return {
     ok: true,
-    snapshotVersion: 3,
+    snapshotVersion: 4,
     generatedAt: now,
     range: {
       id: range,
@@ -653,6 +680,7 @@ export function buildSnapshot(ledgers, options = {}) {
     workspaces,
     origins,
     days,
+    hourly,
     heatmap: {
       // Monday-first weekday × Beijing hour.
       costNano: heatCostNano,
