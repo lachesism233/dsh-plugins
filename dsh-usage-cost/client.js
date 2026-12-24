@@ -1674,11 +1674,9 @@ window.__ModuleLoader__.load({
     }
 
     function TrendCard(props) {
-      const { snap, t } = props
+      const { snap, t, metric, chartType, onMetric, onChartType } = props
       const chartRef = useRef(null)
       const [chartWidth, setChartWidth] = useState(TREND_FALLBACK_WIDTH)
-      const [metric, setMetric] = useState('cost')
-      const [chartType, setChartType] = useState('bar')
       const [hoverKey, setHoverKey] = useState(null)
       const [pinnedKey, setPinnedKey] = useState(null)
 
@@ -1760,11 +1758,11 @@ window.__ModuleLoader__.load({
         sub: isDayGrain ? t('chart.sub') : t('chart.subGrain', { grain: grainLabel }),
         side: h('div', { className: 'luc-trend-controls' },
           h(Segmented, {
-            small: true, ariaLabel: t('chart.metricAria'), value: metric, onChange: setMetric,
+            small: true, ariaLabel: t('chart.metricAria'), value: metric, onChange: onMetric,
             options: [{ id: 'cost', label: t('chart.cost') }, { id: 'tokens', label: t('chart.tokens') }],
           }),
           h(Segmented, {
-            small: true, ariaLabel: t('chart.typeAria'), value: chartType, onChange: setChartType,
+            small: true, ariaLabel: t('chart.typeAria'), value: chartType, onChange: onChartType,
             options: [{ id: 'bar', label: t('chart.bars') }, { id: 'line', label: t('chart.line') }],
           })),
       })
@@ -2494,6 +2492,8 @@ window.__ModuleLoader__.load({
       const [filter, setFilter] = useState(null)
       const [sort, setSort] = useState({ key: 'costNano', dir: 'desc' })
       const [expandedId, setExpandedId] = useState(null)
+      const [trendMetric, setTrendMetric] = useState('cost')
+      const [chartType, setChartType] = useState('bar')
       const tableRef = useRef(null)
 
       function setRange(next) {
@@ -2575,7 +2575,10 @@ window.__ModuleLoader__.load({
                       h(HeroSection, { snap, t }),
                       h(InsightStrip, { snap, t }),
                       h('div', { className: 'luc-grid-main' },
-                        h(TrendCard, { snap, t }),
+                        h(TrendCard, {
+                          snap, t, metric: trendMetric, chartType,
+                          onMetric: setTrendMetric, onChartType: setChartType,
+                        }),
                         h(CompositionCard, { snap, t })),
                       h('div', { className: 'luc-grid-two' },
                         h(ModelsCard, { snap, t, filter, onFilter }),
