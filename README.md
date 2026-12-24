@@ -1,5 +1,8 @@
 # dsh-plugins
 
+[![visitors](https://visitor-badge.laobi.icu/badge?page_id=lachesism233.dsh-plugins)](https://github.com/lachesism233/dsh-plugins)
+
+
 Lachesism233 的 DeepSeek Harness（DSH）插件合集。每个子目录都是一个可独立安装的 bundle。
 
 | 插件 | 包名 | 版本 | 说明 |
