@@ -4,7 +4,7 @@ import { pricingView, resolveModelPrice } from './pricing.js'
 export const CURRENCY = 'CNY'
 export const SYMBOL = '¥'
 export const TIMEZONE = 'Asia/Shanghai'
-export const RANGE_IDS = ['all', '30d', '7d', 'today']
+export const RANGE_IDS = ['all', '30d', '7d', '24h', 'today']
 
 // Chinese statutory holidays in 2026 are off-peak all day; other years fall back to weekdays.
 const HOLIDAYS_2026 = new Set([
@@ -338,6 +338,10 @@ export function listDates(startDate, endDate) {
 export function rangeWindow(range, now = Date.now()) {
   const at = validTime(now) ? now : Date.now()
   const endDate = beijingDate(at)
+  if (range === '24h') {
+    const startAt = at - DAY_MS
+    return { range: '24h', startDate: beijingDate(startAt), endDate, startAt, endAt: at }
+  }
   const days = range === 'today' ? 1 : range === '7d' ? 7 : range === '30d' ? 30 : null
   if (days === null) {
     return { range: 'all', startDate: null, endDate, startAt: null, endAt: at }
@@ -562,7 +566,7 @@ export function buildSnapshot(ledgers, options = {}) {
         heatTokens[cell] += sample.tokens.totalTokens
         heatRequests[cell] += 1
         accumulateTimeBucket(hourMap, Math.floor(sample.time / HOUR_MS) * HOUR_MS, sample)
-        if (range === 'today') accumulateTimeBucket(minuteMap, Math.floor(sample.time / MINUTE_MS) * MINUTE_MS, sample)
+        if (range === 'today' || range === '24h') accumulateTimeBucket(minuteMap, Math.floor(sample.time / MINUTE_MS) * MINUTE_MS, sample)
       }
     }
 
@@ -654,7 +658,7 @@ export function buildSnapshot(ledgers, options = {}) {
     }
   }
   const hours = sortedTimeBuckets(hourMap)
-  const minutes = range === 'today' ? sortedTimeBuckets(minuteMap) : []
+  const minutes = (range === 'today' || range === '24h') ? sortedTimeBuckets(minuteMap) : []
 
   return {
     ok: true,

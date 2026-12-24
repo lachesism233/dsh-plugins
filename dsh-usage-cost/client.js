@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     const NS = 'localUsageCost'
     const PANEL_ID = 'usage-cost'
     const SNAPSHOT_URL = '/dsh-local-usage/snapshot'
-    const RANGES = ['today', '7d', '30d', 'all']
+    const RANGES = ['today', '24h', '7d', '30d', 'all']
     const REFRESH_MS = 15000
     const WEEKDAY_KEYS = ['weekday.0', 'weekday.1', 'weekday.2', 'weekday.3', 'weekday.4', 'weekday.5', 'weekday.6']
     const ORIGIN_KEYS = { user: 'origin.user', subagent: 'origin.subagent', side: 'origin.side', rewind: 'origin.rewind' }
@@ -20,10 +20,12 @@ window.__ModuleLoader__.load({
       subtitle: '把每一次模型调用的 token 和估算花费，摊开来看。',
       'range.aria': '统计范围',
       'range.today': '今天',
+      'range.24h': '近 24 小时',
       'range.all': '全部',
       'range.30d': '近 30 天',
       'range.7d': '近 7 天',
       'range.summary': '{start} → {end} · 北京时间',
+      'range.summary24': '{start} → {end} · 滚动 24 小时 · 北京时间',
       refresh: '刷新',
       refreshing: '正在同步…',
       updated: '更新于 {time}',
@@ -218,6 +220,7 @@ window.__ModuleLoader__.load({
       'sidebar.rangeLabel': '统计范围',
       'sidebar.rangeCustom': '自定义',
       'sidebar.rangeToday': '今天',
+      'sidebar.range24': '近24小时',
       'sidebar.rangeAll': '全部',
       'sidebar.range30': '近30天',
       'sidebar.range7': '近7天',
@@ -251,10 +254,12 @@ window.__ModuleLoader__.load({
       subtitle: "Every model call's tokens and estimated spend, laid out in the open.",
       'range.aria': 'Time range',
       'range.today': 'Today',
+      'range.24h': 'Last 24 hours',
       'range.all': 'All time',
       'range.30d': 'Last 30 days',
       'range.7d': 'Last 7 days',
       'range.summary': '{start} → {end} · Beijing time',
+      'range.summary24': '{start} → {end} · rolling 24 hours · Beijing time',
       refresh: 'Refresh',
       refreshing: 'Syncing…',
       updated: 'Updated {time}',
@@ -449,6 +454,7 @@ window.__ModuleLoader__.load({
       'sidebar.rangeLabel': 'Period',
       'sidebar.rangeCustom': 'Custom',
       'sidebar.rangeToday': 'Today',
+      'sidebar.range24': '24h',
       'sidebar.rangeAll': 'All',
       'sidebar.range30': '30d',
       'sidebar.range7': '7d',
@@ -632,6 +638,12 @@ window.__ModuleLoader__.load({
     }
 
     function trendRangeBounds(snap) {
+      const range = snap && snap.range ? snap.range : null
+      if (range && range.id === '24h' && Number.isFinite(Number(range.startAt)) && Number.isFinite(Number(range.endAt))) {
+        const startMs = Math.floor(Number(range.startAt) / MINUTE_MS) * MINUTE_MS
+        const endMs = Math.ceil(Number(range.endAt) / MINUTE_MS) * MINUTE_MS
+        return { startMs, endMs, spanMinutes: Math.max(1, Math.round((endMs - startMs) / MINUTE_MS)) }
+      }
       const startMs = beijingDayStartMs(snap && snap.range ? snap.range.startDate : '')
       const endMs = beijingDayStartMs(snap && snap.range ? snap.range.endDate : '') + DAY_MS
       return { startMs, endMs, spanMinutes: Math.max(1, Math.round((endMs - startMs) / MINUTE_MS)) }
@@ -644,7 +656,7 @@ window.__ModuleLoader__.load({
         : TREND_FALLBACK_WIDTH
       const plotWidth = Math.max(120, width - TREND_Y_AXIS_PX)
       const maxBuckets = Math.max(1, Math.floor(plotWidth / TREND_MIN_SLOT_PX))
-      const hasMinutes = Boolean(snap && snap.range && snap.range.id === 'today' && Array.isArray(snap.minutes))
+      const hasMinutes = Boolean(snap && snap.range && (snap.range.id === 'today' || snap.range.id === '24h') && Array.isArray(snap.minutes))
       const candidates = TREND_GRAINS.filter((grain) => grain >= 60 || hasMinutes)
       for (const grain of candidates) {
         if (Math.ceil(spanMinutes / grain) <= maxBuckets) return grain
@@ -664,6 +676,7 @@ window.__ModuleLoader__.load({
       const { startMs, endMs } = trendRangeBounds(snap)
       const grainMs = grainMinutes * MINUTE_MS
       const count = Math.max(1, Math.ceil((endMs - startMs) / grainMs))
+      const rolling24h = Boolean(snap.range && snap.range.id === '24h')
       const points = []
       for (let index = 0; index < count; index++) {
         const start = startMs + index * grainMs
@@ -680,8 +693,13 @@ window.__ModuleLoader__.load({
           xLabel = shortDay(date)
           displayLabel = date === endDate ? shortDay(date) : shortDay(date) + '–' + shortDay(endDate)
         } else {
-          const endClock = beijingDateOfMs(end) === date ? beijingClockOfMs(end) : '24:00'
-          displayLabel = beijingClockOfMs(start) + '–' + endClock
+          const startClock = beijingClockOfMs(start)
+          const endDay = beijingDateOfMs(end)
+          const endsAtMidnight = beijingClockOfMs(end) === '00:00'
+          const endClock = endsAtMidnight ? '24:00' : beijingClockOfMs(end)
+          displayLabel = endDay === date || endsAtMidnight
+            ? startClock + '–' + endClock
+            : startClock + '–' + shortDay(endDay) + ' ' + endClock
           xLabel = snap.range.id === 'today' ? beijingClockOfMs(start) : shortDay(date) + ' ' + beijingClockOfMs(start)
         }
         points.push({
@@ -704,7 +722,7 @@ window.__ModuleLoader__.load({
           savedNano: 0,
           unpricedRequests: 0,
           unpricedTokens: 0,
-          sessions: grainMinutes === 1440 ? 0 : null,
+          sessions: grainMinutes === 1440 && !rolling24h ? 0 : null,
         })
       }
 
@@ -717,7 +735,7 @@ window.__ModuleLoader__.load({
         point.unpricedTokens += entry.unpricedTokens || 0
       }
 
-      if (grainMinutes >= 1440) {
+      if (grainMinutes >= 1440 && !rolling24h) {
         for (const day of snap.days || []) {
           const index = Math.floor((beijingDayStartMs(day.date) - startMs) / grainMs)
           if (index < 0 || index >= count) continue
@@ -725,7 +743,7 @@ window.__ModuleLoader__.load({
           if (grainMinutes === 1440) points[index].sessions += day.sessions || 0
         }
       } else {
-        const source = grainMinutes < 60 ? (snap.minutes || []) : (snap.hours || [])
+        const source = (rolling24h || grainMinutes < 60) ? (snap.minutes || []) : (snap.hours || [])
         for (const entry of source) {
           if (!entry || !Number.isFinite(entry.time)) continue
           const index = Math.floor((entry.time - startMs) / grainMs)
@@ -991,13 +1009,13 @@ window.__ModuleLoader__.load({
       return { get, load, refresh, subscribe, retain, dispose }
     }
 
-    function useUsageSnapshot(store, range) {
+    function useUsageSnapshot(store, range, enabled = true) {
       const [entry, setEntry] = useState(() => ({
         range,
         ...(store && typeof store.get === 'function' ? store.get(range) : EMPTY_STATE),
       }))
       useEffect(() => {
-        if (!store) return undefined
+        if (!store || !enabled) return undefined
         let active = true
         const sync = () => {
           if (!active) return
@@ -1014,7 +1032,7 @@ window.__ModuleLoader__.load({
           unsubscribe()
           release()
         }
-      }, [store, range])
+      }, [store, range, enabled])
       if (entry.range === range) return entry
       return { range, ...(store && typeof store.get === 'function' ? store.get(range) : EMPTY_STATE) }
     }
@@ -1089,7 +1107,7 @@ window.__ModuleLoader__.load({
 
     const DISPLAY_PREFS_KEY = 'dsh.localUsageCost.sidebarDisplay.v1'
     const DEFAULT_DISPLAY_PREFS = Object.freeze({ metric: 'cost', range: 'all', from: '', to: '' })
-    const DISPLAY_RANGES = ['all', '30d', '7d', 'today', 'custom']
+    const DISPLAY_RANGES = ['all', '30d', '7d', '24h', 'today', 'custom']
     const DASHBOARD_RANGE_KEY = 'dsh.localUsageCost.dashboardRange.v1'
     const DASHBOARD_TREND_METRIC_KEY = 'dsh.localUsageCost.dashboardTrendMetric.v1'
     const DASHBOARD_COMPOSITION_METRIC_KEY = 'dsh.localUsageCost.dashboardCompositionMetric.v1'
@@ -1227,6 +1245,7 @@ window.__ModuleLoader__.load({
     function sidebarRangeShort(t, prefs) {
       if (prefs.range === 'all') return t('sidebar.rangeAll')
       if (prefs.range === 'today') return t('sidebar.rangeToday')
+      if (prefs.range === '24h') return t('sidebar.range24')
       if (prefs.range === '30d') return t('sidebar.range30')
       if (prefs.range === '7d') return t('sidebar.range7')
       if (isIsoDate(prefs.from) && isIsoDate(prefs.to) && prefs.from <= prefs.to) {
@@ -1257,6 +1276,27 @@ window.__ModuleLoader__.load({
 
     function summarizeSidebar(snap, prefs) {
       if (!snap) return null
+      if (prefs.range === '24h') {
+        if (!snap.range || snap.range.id !== '24h') {
+          return {
+            costNano: 0, totalTokens: 0, requests: 0, unpricedRequests: 0, unpricedTokens: 0,
+            startDate: '', endDate: '', startAt: null, endAt: null, unavailable: true, coverage: null,
+          }
+        }
+        return {
+          costNano: snap.stats.costNano,
+          totalTokens: snap.stats.tokens.totalTokens,
+          requests: snap.stats.requests,
+          unpricedRequests: snap.stats.unpricedRequests,
+          unpricedTokens: snap.stats.unpricedTokens,
+          startDate: snap.range.startDate,
+          endDate: snap.range.endDate,
+          startAt: snap.range.startAt,
+          endAt: snap.range.endAt,
+          unavailable: false,
+          coverage: sidebarCoverage(snap),
+        }
+      }
       const window = sidebarWindow(snap, prefs)
       const coverage = sidebarCoverage(snap)
       // A custom range is an explicit claim over those dates; never pass off a
@@ -1296,8 +1336,11 @@ window.__ModuleLoader__.load({
       const stateStatus = options.stateStatus || 'idle'
       const rangeShort = sidebarRangeShort(t, prefs)
       const summary = snap ? summarizeSidebar(snap, prefs) : null
-      const noReadable = Boolean(snap && snap.incomplete && snap.stats.sessions === 0)
-      const customUnavailable = Boolean(summary && summary.unavailable)
+      const noReadable = Boolean(snap && (
+        (snap.incomplete && snap.stats.sessions === 0)
+        || (prefs.range === '24h' && summary && summary.unavailable)
+      ))
+      const customUnavailable = prefs.range === 'custom' && Boolean(summary && summary.unavailable)
       const pricing = snap && snap.pricing ? snap.pricing : null
       const requests = summary ? summary.requests : 0
       const unpricedRequests = summary ? summary.unpricedRequests : 0
@@ -1323,8 +1366,14 @@ window.__ModuleLoader__.load({
 
       let title = t('panel')
       if (summary && snap) {
+        const rangeStart = prefs.range === '24h' && summary.startAt !== null && summary.startAt !== undefined
+          ? formatShortDateTime(summary.startAt)
+          : summary.startDate
+        const rangeEnd = prefs.range === '24h' && summary.endAt !== null && summary.endAt !== undefined
+          ? formatShortDateTime(summary.endAt)
+          : summary.endDate
         title += '\n' + t('sidebar.rangeLine', {
-          range: sidebarRangeName(t, prefs), start: summary.startDate, end: summary.endDate,
+          range: sidebarRangeName(t, prefs), start: rangeStart, end: rangeEnd,
         })
       }
       if (snap && summary && customUnavailable && !noReadable) {
@@ -1383,9 +1432,12 @@ window.__ModuleLoader__.load({
 
     function SidebarTrailing(props) {
       const t = makeTranslator(props.t)
-      const state = useUsageSnapshot(props.store, 'all')
       const prefs = useDisplayPrefs(props.prefs)
+      const active24h = prefs.range === '24h'
+      const allState = useUsageSnapshot(props.store, 'all', !active24h)
+      const dayState = useUsageSnapshot(props.store, '24h', active24h)
       if (!props.wide) return null
+      const state = active24h ? dayState : allState
       const snap = state.snap
       const stale = state.status === 'stale' && Boolean(snap)
       const badge = sidebarBadgeDisplay(snap, prefs, t, { stale, stateStatus: state.status })
@@ -1415,11 +1467,15 @@ window.__ModuleLoader__.load({
     function SidebarDisplaySettings(props) {
       const t = makeTranslator(props.t)
       const prefsState = useDisplayPrefs(props.prefs)
-      const allState = useUsageSnapshot(props.store, 'all')
-      const snap = allState.snap
+      const active24h = prefsState.range === '24h'
+      const historyState = useUsageSnapshot(props.store, 'all')
+      const dayState = useUsageSnapshot(props.store, '24h', active24h)
+      const historySnap = historyState.snap
+      const snap = active24h ? dayState.snap : historySnap
+      const activeState = active24h ? dayState : historyState
       const detailsRef = useRef(null)
-      const [from, setFrom] = useState(() => prefsState.from || (snap && snap.range ? snap.range.startDate : ''))
-      const [to, setTo] = useState(() => prefsState.to || (snap && snap.range ? snap.range.endDate : ''))
+      const [from, setFrom] = useState(() => prefsState.from || (historySnap && historySnap.range ? historySnap.range.startDate : ''))
+      const [to, setTo] = useState(() => prefsState.to || (historySnap && historySnap.range ? historySnap.range.endDate : ''))
       const [error, setError] = useState('')
 
       useEffect(() => {
@@ -1463,18 +1519,18 @@ window.__ModuleLoader__.load({
         let nextFrom = from
         let nextTo = to
         if (!isIsoDate(nextFrom) || !isIsoDate(nextTo)) {
-          nextFrom = snap && snap.range ? snap.range.startDate : ''
-          nextTo = snap && snap.range ? snap.range.endDate : ''
+          nextFrom = historySnap && historySnap.range ? historySnap.range.startDate : ''
+          nextTo = historySnap && historySnap.range ? historySnap.range.endDate : ''
         }
         if (!isIsoDate(nextFrom) || !isIsoDate(nextTo)) {
           setError(t('sidebar.customIncomplete'))
           return
         }
         if (nextFrom > nextTo) {
-          nextFrom = snap && snap.range ? snap.range.startDate : nextFrom
-          nextTo = snap && snap.range ? snap.range.endDate : nextTo
+          nextFrom = historySnap && historySnap.range ? historySnap.range.startDate : nextFrom
+          nextTo = historySnap && historySnap.range ? historySnap.range.endDate : nextTo
         }
-        const coverage = sidebarCoverage(snap)
+        const coverage = sidebarCoverage(historySnap)
         if (!coverage) {
           setError(t('sidebar.customNoData'))
           return
@@ -1497,7 +1553,7 @@ window.__ModuleLoader__.load({
           setError(t('sidebar.customOrder'))
           return
         }
-        const coverage = sidebarCoverage(snap)
+        const coverage = sidebarCoverage(historySnap)
         if (!coverage) {
           setError(t('sidebar.customNoData'))
           return
@@ -1522,9 +1578,9 @@ window.__ModuleLoader__.load({
 
       const rangeShort = sidebarRangeShort(t, prefsState)
       const metricShort = prefsState.metric === 'tokens' ? t('chart.tokens') : t('chart.cost')
-      const coverage = sidebarCoverage(snap)
-      const stale = allState.status === 'stale' && Boolean(snap)
-      const badge = sidebarBadgeDisplay(snap, prefsState, t, { stale, stateStatus: allState.status })
+      const coverage = sidebarCoverage(historySnap)
+      const stale = activeState.status === 'stale' && Boolean(snap)
+      const badge = sidebarBadgeDisplay(snap, prefsState, t, { stale, stateStatus: activeState.status })
       const summary = badge.summary
       const customUnavailable = badge.customUnavailable
       const savedOutsideError = customUnavailable
@@ -1568,9 +1624,10 @@ window.__ModuleLoader__.load({
           h('div', { className: 'luc-display-row' },
             h('span', { className: 'luc-display-label' }, t('sidebar.rangeLabel')),
             h(Segmented, {
-              small: true, ariaLabel: t('sidebar.rangeLabel'), value: prefsState.range, onChange: chooseRange,
+              small: true, wrap: true, ariaLabel: t('sidebar.rangeLabel'), value: prefsState.range, onChange: chooseRange,
               options: [
                 { id: 'today', label: t('range.today') },
+                { id: '24h', label: t('range.24h') },
                 { id: '7d', label: t('range.7d') },
                 { id: '30d', label: t('range.30d') },
                 { id: 'all', label: t('range.all') },
@@ -1599,7 +1656,7 @@ window.__ModuleLoader__.load({
 
     function Segmented(props) {
       return h('div', {
-        className: cx('luc-seg', props.small && 'luc-seg-sm'),
+        className: cx('luc-seg', props.small && 'luc-seg-sm', props.wrap && 'luc-seg-wrap'),
         role: 'group',
         'aria-label': props.ariaLabel,
       }, props.options.map((option) => h('button', {
@@ -1678,11 +1735,15 @@ window.__ModuleLoader__.load({
           ariaLabel: t('range.aria'),
           value: props.range,
           onChange: props.onRange,
+          wrap: true,
           options: RANGES.map((id) => ({ id, label: t('range.' + id) })),
         }),
         h('div', { className: 'luc-toolbar-meta' },
           snap && snap.range
-            ? h('span', { className: 'luc-toolbar-range' }, t('range.summary', { start: snap.range.startDate, end: snap.range.endDate }))
+            ? h('span', { className: 'luc-toolbar-range' },
+              snap.range.id === '24h'
+                ? t('range.summary24', { start: formatShortDateTime(snap.range.startAt), end: formatShortDateTime(snap.range.endAt) })
+                : t('range.summary', { start: snap.range.startDate, end: snap.range.endDate }))
             : null,
           h('span', { className: 'luc-toolbar-dot', 'aria-hidden': true }),
           h('span', { className: 'luc-toolbar-auto' }, t('autoRefresh'))))
@@ -2770,6 +2831,7 @@ html[data-platform='darwin'] .luc-header { padding-top: calc(28px + var(--dsh-fr
 .luc-seg-btn[aria-pressed='true'] { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-weight: 600; box-shadow: 0 1px 3px color-mix(in srgb, var(--dsw-alias-label-primary) 13%, transparent); }
 .luc-seg-sm { padding: 2px; border-radius: var(--dsw-radius-sm, 6px); }
 .luc-seg-sm .luc-seg-btn { height: 24px; padding: 0 9px; font-size: 12px; line-height: 18px; }
+.luc-seg-wrap { display: flex; flex-wrap: wrap; max-width: 100%; }
 
 .luc-banner { display: flex; align-items: flex-start; gap: 8px; padding: 9px 12px; border-radius: var(--dsw-radius-md, 8px); border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 32%, var(--dsw-alias-border-l1)); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-label-primary); font-size: 12px; line-height: 18px; }
 .luc-banner-dot { flex: none; width: 7px; height: 7px; margin-top: 5px; border-radius: 50%; background: var(--dsw-alias-state-warn-primary); }

@@ -204,7 +204,7 @@ const baseEntries = () => [
   const bad = await c.getJson('1y')
   eq('invalid range 400', bad.status, 400)
   eq('invalid range error code', bad.json.error, 'invalid-range')
-eq('invalid range allowed list', bad.json.allowed.join(','), 'all,30d,7d,today')
+eq('invalid range allowed list', bad.json.allowed.join(','), 'all,30d,7d,24h,today')
 
   const liveHeader = { id: 'session-live', createdAt: now, cwd: 'C:\\live', origin: 'user', version: 4 }
   const liveEvents = [
@@ -397,6 +397,38 @@ eq('today range cost', today.stats.costNano, costNanoFor(flash, { input: 1000, r
   eq('7d has more requests than today', week.stats.requests, 2)
   const all = (await c.getJson('all')).json
   eq('all also includes older session', all.stats.tokens.totalTokens, 1100 + 5500 + 7700)
+}
+
+// Rolling 24h range: includes samples within now-24h..now, even across midnight.
+{
+  const recentTime = hours(12)
+  const tooOldTime = hours(25)
+  const c = makeContext([
+    {
+      header: { id: 'session-rolling', createdAt: days(3), cwd: 'C:\\work\\rolling', origin: 'user', version: 4 },
+      events: [
+        { type: 'session/title', seq: 0, time: recentTime, data: { title: 'Rolling 24h', source: { kind: 'user' } } },
+        msg(1, tooOldTime, 1, 1, 'opencode-go', flash, { inputTokens: 9000, outputTokens: 900 }),
+        msg(2, recentTime, 2, 1, 'opencode-go', flash, { inputTokens: 2000, outputTokens: 200 }),
+      ],
+    },
+  ])
+  apply(c.ctx, { pricing: makePricing().pricing })
+  const rolling = (await c.getJson('24h')).json
+  eq('24h range id', rolling.range.id, '24h')
+  eq('24h range duration is exactly 24h', rolling.range.endAt - rolling.range.startAt, 24 * 60 * 60 * 1000)
+  check('24h range end is near request time', rolling.range.endAt >= now && rolling.range.endAt <= Date.now())
+  eq('24h range requests only inside rolling window', rolling.stats.requests, 1)
+  eq('24h range sessions', rolling.stats.sessions, 1)
+  eq('24h range tokens only inside rolling window', rolling.stats.tokens.totalTokens, 2200)
+  eq('24h range cost', rolling.stats.costNano, costNanoFor(flash, { input: 2000, read: 0, write: 0, output: 200 }, recentTime, priceBook))
+  eq('24h range days span two Beijing dates', rolling.days.length, 2)
+  eq('24h range days sum tokens', rolling.days.reduce((s, d) => s + d.tokens, 0), rolling.stats.tokens.totalTokens)
+  eq('24h range hours sum tokens', rolling.hours.reduce((s, h) => s + h.tokens, 0), rolling.stats.tokens.totalTokens)
+  eq('24h range minutes sum tokens', rolling.minutes.reduce((s, m) => s + m.tokens, 0), rolling.stats.tokens.totalTokens)
+  eq('24h range minute buckets populated', rolling.minutes.length, 1)
+  eq('24h range minute bucket tokens', rolling.minutes[0].tokens, 2200)
+  check('24h range minute bucket time is minute aligned', rolling.minutes[0].time % 60000 === 0)
 }
 
 // Manual refresh re-fetches official prices; changed rates reprice the rebuilt ledgers.

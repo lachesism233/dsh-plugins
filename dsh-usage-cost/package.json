@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-usage-cost",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
-  "description": "Local DSH usage ledger with official model-matched pricing (cached), adaptive minute-to-week trend granularity with bar/smooth-line charts, remembered range and chart choices, customizable sidebar badge, and detailed usage analytics",
+  "description": "Local DSH usage ledger with official model-matched pricing (cached), rolling 24-hour range, adaptive minute-to-week trend granularity with bar/smooth-line charts, remembered range and chart choices, customizable sidebar badge, and detailed usage analytics",
   "type": "module",
   "exports": {
     ".": "./index.js",

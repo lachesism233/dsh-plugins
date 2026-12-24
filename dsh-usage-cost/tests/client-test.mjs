@@ -63,6 +63,7 @@ for (const file of files) {
 const snaps = {
   all: buildSnapshot(ledgers, { now, range: 'all', pricing: pricingMeta }),
   today: buildSnapshot(ledgers, { now, range: 'today', pricing: pricingMeta }),
+  '24h': buildSnapshot(ledgers, { now, range: '24h', pricing: pricingMeta }),
   '7d': buildSnapshot(ledgers, { now, range: '7d', pricing: pricingMeta }),
   '30d': buildSnapshot(ledgers, { now, range: '30d', pricing: pricingMeta }),
 }
@@ -741,6 +742,61 @@ const all = snaps.all
   await cleanupApp(app3)
 }
 
+// 2d. rolling 24h range: dashboard, trend window, and remembered range
+{
+  const formatShortTime = (ms) => {
+    const d = new Date(ms + 8 * 60 * 60 * 1000)
+    return d.toISOString().slice(5, 10) + ' ' + String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0')
+  }
+  const rolling = snaps['24h']
+  const alignedStart = Math.floor(rolling.range.startAt / 60000) * 60000
+  const alignedEnd = Math.ceil(rolling.range.endAt / 60000) * 60000
+  const rollingSpanMinutes = Math.round((alignedEnd - alignedStart) / 60000)
+  const expectedHourlyBuckets = Math.ceil(rollingSpanMinutes / 30)
+  const app = await makeApp()
+  const view = await renderSlot(app, 'main')
+  const root = view.container
+  await flush(60)
+  const range24 = btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', '近 24 小时')
+  check('dashboard toolbar includes Last 24 hours option', Boolean(range24))
+  await click(app, range24)
+  await flush(60)
+  check('switching range requests range=24h', app.fetchCalls.some((call) => call.url.endsWith('range=24h')))
+  eq('24h range button is active', range24.getAttribute('aria-pressed'), 'true')
+  eq('dashboard range memory stores 24h', dom.window.localStorage.getItem('dsh.localUsageCost.dashboardRange.v1'), '24h')
+  const summaryText = root.querySelector('.luc-toolbar-range').textContent
+  check('24h toolbar summary shows exact rolling timestamps', summaryText.includes('滚动 24 小时') && summaryText.includes(formatShortTime(rolling.range.startAt)) && summaryText.includes(formatShortTime(rolling.range.endAt)), summaryText)
+  if (rolling.stats.requests > 0) {
+    eq('24h dashboard total cost matches rolling snapshot', root.querySelector('.luc-hero-value').textContent, yuan(rolling.stats.costNano))
+    eq('24h dashboard session rows match rolling snapshot', root.querySelectorAll('.luc-table-row').length, rolling.sessions.length)
+    eq('24h trend keeps 30-minute grain at fallback width', root.querySelector('.luc-trend-card').getAttribute('data-grain'), '30')
+    eq('24h trend bucket count follows rolling window span', root.querySelectorAll('.luc-trend-card .luc-bar-col').length, expectedHourlyBuckets)
+    check('24h trend first bucket starts at minute-aligned rolling start', Number(root.querySelector('.luc-trend-card .luc-bar-col').getAttribute('data-start')) === alignedStart && alignedStart > rolling.range.startAt - 60000 && alignedStart <= rolling.range.startAt)
+    check('24h trend labels include both dates and time', /\d{2}-\d{2} \d{2}:\d{2}/.test(textOf(root.querySelector('.luc-trend-card'))))
+    check('24h trend footer reports dynamic bucket count', textOf(root.querySelector('.luc-chart-footer')).includes('时段均') && textOf(root.querySelector('.luc-chart-footer')).includes(`${expectedHourlyBuckets} 个时段`), textOf(root.querySelector('.luc-chart-footer')))
+    check('24h readout includes a clock bucket range', /\d{2}:\d{2}–\d{2}:\d{2}/.test(textOf(root.querySelector('.luc-chart-readout'))), textOf(root.querySelector('.luc-chart-readout')))
+    await click(app, btnText(root.querySelector('.luc-trend-card'), '.luc-seg-btn', '折线'))
+    eq('24h line chart renders smooth SVG path', root.querySelectorAll('.luc-trend-card .luc-line-stroke').length, 1)
+    eq('24h line chart point count follows rolling buckets', root.querySelectorAll('.luc-trend-card .luc-line-dot').length, expectedHourlyBuckets)
+    eq('24h line chart has one fewer cubic segment', root.querySelector('.luc-trend-card .luc-line-stroke').getAttribute('d').split(' C ').length - 1, expectedHourlyBuckets - 1)
+  } else {
+    check('24h empty dashboard renders empty state', textOf(root.querySelector('.luc-empty-card')).includes('这段时间还没有用量记录'))
+  }
+  eq('no missing keys in 24h dashboard test', app.missing.size, 0)
+  eq('no errors in 24h dashboard test', consoleErrors.length, 0)
+  await cleanupApp(app)
+
+  const app2 = await makeApp({ keepStorage: true })
+  const view2 = await renderSlot(app2, 'main')
+  const root2 = view2.container
+  await flush(60)
+  eq('re-entering restores remembered 24h range', btnText(root2.querySelector('.luc-toolbar'), '.luc-seg-btn', '近 24 小时').getAttribute('aria-pressed'), 'true')
+  check('restored 24h dashboard loads range=24h', app2.fetchCalls.some((call) => call.url.endsWith('range=24h')))
+  if (rolling.stats.requests > 0) eq('restored 24h dashboard shows rolling cost', root2.querySelector('.luc-hero-value').textContent, yuan(rolling.stats.costNano))
+  else check('restored empty 24h dashboard renders empty state', textOf(root2.querySelector('.luc-empty-card')).includes('这段时间还没有用量记录'))
+  await cleanupApp(app2)
+}
+
 // 3. stale warning + successful refresh
 {
   const fetchState = makeFetch()
@@ -827,6 +883,10 @@ const all = snaps.all
   const sumDays = (from, to) => all.days
     .filter((day) => day.date >= from && day.date <= to)
     .reduce((acc, day) => ({ costNano: acc.costNano + day.costNano, tokens: acc.tokens + day.tokens }), { costNano: 0, tokens: 0 })
+  const formatShortTime = (ms) => {
+    const d = new Date(ms + 8 * 60 * 60 * 1000)
+    return d.toISOString().slice(5, 10) + ' ' + String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0')
+  }
 
   eq('customization shares one all snapshot fetch', app.fetchCalls.filter((c) => c.url === '/dsh-local-usage/snapshot?range=all').length, 1)
   eq('default badge includes visible range and cost', costEl().textContent, '全部 · ' + yuan(all.stats.costNano))
@@ -882,6 +942,21 @@ const all = snaps.all
   await click(app, valueButton('显示指标', '费用'))
   eq('30d cost badge shows range + estimated cost', costEl().textContent, '近30天 · ' + yuan(thirty.costNano))
   check('30d cost badge title gives estimated cost and caveat', costEl().title.includes('估算费用：' + yuan(thirty.costNano)) && costEl().title.includes('按 DeepSeek 官方牌价估算，不是实际账单'), costEl().title)
+
+  const rolling = snaps['24h']
+  await click(app, valueButton('统计范围', '近 24 小时'))
+  await flush(60)
+  eq('24h cost badge uses exact rolling snapshot stats', costEl().textContent, '近24小时 · ' + yuan(rolling.stats.costNano))
+  eq('sidebar badge data attribute records 24h', costEl().getAttribute('data-luc-sidebar-range'), '24h')
+  eq('24h range preference persisted', stored().range, '24h')
+  check('sidebar loads rolling 24h snapshot when selected', app.fetchCalls.some((call) => call.url.endsWith('range=24h')))
+  check('24h badge title names rolling range with exact window times', costEl().title.includes(`范围：近 24 小时（${formatShortTime(rolling.range.startAt)} → ${formatShortTime(rolling.range.endAt)}，北京时间）`) && costEl().title.includes('估算费用：' + yuan(rolling.stats.costNano)), costEl().title)
+  eq('popover preview follows 24h selection', preview().textContent, costEl().textContent)
+  await click(app, valueButton('显示指标', 'Token'))
+  eq('24h token badge shows rolling snapshot token total', costEl().textContent, '近24小时 · ' + compact(rolling.stats.tokens.totalTokens) + ' tok')
+  check('24h token badge title includes exact total and window', costEl().title.includes(`范围：近 24 小时（${formatShortTime(rolling.range.startAt)} → ${formatShortTime(rolling.range.endAt)}，北京时间）`) && costEl().title.includes('Token 用量：' + compact(rolling.stats.tokens.totalTokens)), costEl().title)
+  await click(app, valueButton('显示指标', '费用'))
+  eq('returning to cost keeps 24h rolling range', costEl().textContent, '近24小时 · ' + yuan(rolling.stats.costNano))
 
   await click(app, valueButton('统计范围', '自定义'))
   const allSummary = sumDays(all.range.startDate, endDate)
@@ -1216,6 +1291,7 @@ const all = snaps.all
   const settingsText = textOf(view.container.querySelector('.luc-display-popover'))
   check('English customization panel copy', settingsText.includes('Sidebar badge') && settingsText.includes('Metric') && settingsText.includes('Period') && settingsText.includes('Custom') && settingsText.includes('Badge preview') && settingsText.includes('Changes only the sidebar badge'))
   check('English Today option available in both dashboard and badge settings', Boolean(btnText(view.container.querySelector('.luc-toolbar'), '.luc-seg-btn', 'Today')) && Boolean(btnText(view.container.querySelector('.luc-display-popover'), '.luc-seg-btn', 'Today')))
+  check('English Last 24 hours option available in both dashboard and badge settings', Boolean(btnText(view.container.querySelector('.luc-toolbar'), '.luc-seg-btn', 'Last 24 hours')) && Boolean(btnText(view.container.querySelector('.luc-display-popover'), '.luc-seg-btn', 'Last 24 hours')))
   await click(app, btnText(view.container.querySelector('.luc-toolbar'), '.luc-seg-btn', 'Today'))
   await flush(60)
   if (snaps.today.stats.requests > 0) {
