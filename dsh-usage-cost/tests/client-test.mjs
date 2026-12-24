@@ -44,6 +44,12 @@ const catalogState = { catalog, status: 'fresh', error: null, errorAt: null }
 const pricingMeta = {
   ...pricingView({ book: officialPriceBook, status: 'fresh', error: null, errorAt: null }, now),
   catalog: catalogView(catalogState, now, { usdCnyRate: 7.2 }),
+  fx: {
+    base: 'USD', quote: 'CNY', status: 'fresh', rate: 7.2, source: 'open.er-api.com',
+    sourceUrl: 'https://open.er-api.com/v6/latest/USD', observedAt: now - 900_000,
+    fetchedAt: now - 1000, expiresAt: now + 6 * 60 * 60 * 1000 - 1000,
+    ttlMs: 6 * 60 * 60 * 1000, refreshError: false, errorAt: null,
+  },
 }
 const rootDir = path.join(process.env.DSH_HOME, 'sessions')
 const files = []
@@ -1314,6 +1320,61 @@ const all = snaps.all
     check('methodology footer names both fetched sources', methodText.includes('DeepSeek 官方牌价与 models.dev 模型目录') && textOf(root.querySelector('.luc-price-table')).includes('deepseek-flash'))
     eq('no missing keys with catalog pricing UI', app.missing.size, 0)
     eq('no errors with catalog pricing UI', consoleErrors.length, 0)
+    await cleanupApp(app)
+  }
+
+  // Live USD/CNY exchange-rate metadata is shown in the methodology card with source and timestamps.
+  {
+    const { snap } = scenarioSnap({ includeKnown: true, includeUnknown: false })
+    snap.pricing = {
+      ...snap.pricing,
+      fx: {
+        ...snap.pricing.fx, status: 'fresh', rate: 6.711443, source: 'open.er-api.com',
+        observedAt: Date.now() - 3_600_000, fetchedAt: Date.now() - 60_000,
+        expiresAt: Date.now() + 6 * 60 * 60 * 1000 - 60_000,
+      },
+      catalog: { ...snap.pricing.catalog, usdCnyRate: 6.711443 },
+    }
+    const { app, root } = await pricingApp(snap)
+    await click(app, root.querySelector('.luc-method-summary'))
+    const fxBlock = root.querySelector('.luc-method-fx')
+    const fxText = textOf(fxBlock)
+    const methodText = textOf(root.querySelector('.luc-method'))
+    check('methodology shows live FX rate, source, and observation/fetch/expiry times', Boolean(fxBlock) && fxBlock.getAttribute('data-luc-fx') === 'fresh' && fxText.includes('实时汇率：1 USD = 6.711443 CNY') && fxText.includes('open.er-api.com') && fxText.includes('数据时间') && fxText.includes('缓存至'), fxText)
+    check('catalog summary and cost methodology reflect live FX conversion', textOf(root.querySelector('.luc-method-catalog')).includes('1 USD = 6.711443 CNY') && methodText.includes('实时 USD→CNY 汇率') && methodText.includes('DSH_USAGE_USD_CNY'), methodText.slice(0, 260))
+    eq('no missing keys with live FX metadata', app.missing.size, 0)
+    await cleanupApp(app)
+  }
+
+  // FX stale, refresh-error, fallback and explicit override states have explanatory copy.
+  {
+    const { snap } = scenarioSnap({ includeKnown: true, includeUnknown: false })
+    snap.pricing = { ...snap.pricing, fx: { ...snap.pricing.fx, status: 'stale', rate: 6.703, source: 'frankfurter.dev (ECB)' } }
+    const { app, root } = await pricingApp(snap)
+    await click(app, root.querySelector('.luc-method-summary'))
+    const fxBlock = root.querySelector('.luc-method-fx')
+    check('methodology shows stale FX fallback source and retry cadence', fxBlock.getAttribute('data-luc-fx') === 'stale' && textOf(fxBlock).includes('汇率缓存已过期且刷新失败') && textOf(fxBlock).includes('1 USD = 6.703 CNY') && textOf(fxBlock).includes('frankfurter.dev (ECB)') && textOf(fxBlock).includes('2 分钟'), textOf(fxBlock))
+    eq('no missing keys with stale FX metadata', app.missing.size, 0)
+    await cleanupApp(app)
+  }
+  {
+    const { snap } = scenarioSnap({ includeKnown: true, includeUnknown: false })
+    snap.pricing = { ...snap.pricing, fx: { ...snap.pricing.fx, status: 'fallback', rate: 7.2, source: null, refreshError: true } }
+    const { app, root } = await pricingApp(snap)
+    await click(app, root.querySelector('.luc-method-summary'))
+    const fxBlock = root.querySelector('.luc-method-fx')
+    check('methodology explains FX fallback to 7.2', fxBlock.getAttribute('data-luc-fx') === 'fallback' && textOf(fxBlock).includes('尚未取得实时汇率') && textOf(fxBlock).includes('1 USD = 7.2 CNY') && textOf(fxBlock).includes('自动重算'), textOf(fxBlock))
+    eq('no missing keys with fallback FX metadata', app.missing.size, 0)
+    await cleanupApp(app)
+  }
+  {
+    const { snap } = scenarioSnap({ includeKnown: true, includeUnknown: false })
+    snap.pricing = { ...snap.pricing, fx: { ...snap.pricing.fx, status: 'override', rate: 7.35, source: 'env', observedAt: null, fetchedAt: null, expiresAt: null, ttlMs: null } }
+    const { app, root } = await pricingApp(snap)
+    await click(app, root.querySelector('.luc-method-summary'))
+    const fxBlock = root.querySelector('.luc-method-fx')
+    check('methodology explains explicit env FX override', fxBlock.getAttribute('data-luc-fx') === 'override' && textOf(fxBlock).includes('手动固定汇率') && textOf(fxBlock).includes('1 USD = 7.35 CNY') && textOf(fxBlock).includes('DSH_USAGE_USD_CNY'), textOf(fxBlock))
+    eq('no missing keys with override FX metadata', app.missing.size, 0)
     await cleanupApp(app)
   }
 

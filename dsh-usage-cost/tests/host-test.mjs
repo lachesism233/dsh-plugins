@@ -79,6 +79,35 @@ function makeCatalog(initial = {}) {
   }
 }
 
+function makeFx(initial = {}) {
+  let rateBook = initial.rateBook || null
+  let calls = 0
+  let error = initial.error || null
+  const service = {
+    async ensureFresh() {
+      calls += 1
+      return service.getState()
+    },
+    getState() {
+      return {
+        rateBook,
+        status: !rateBook ? 'unavailable' : now < rateBook.expiresAt ? 'fresh' : 'stale',
+        error,
+        errorAt: error ? now : null,
+        ttlMs: 6 * 60 * 60 * 1000,
+        fetching: false,
+      }
+    },
+    dispose() {},
+  }
+  return {
+    service,
+    calls: () => calls,
+    setRateBook(value) { rateBook = value },
+    setError(value) { error = value },
+  }
+}
+
 function applyHost(c, pricing = makePricing().pricing, catalog = makeCatalog().catalog) {
   apply(c.ctx, { pricing, catalog, usdCnyRate: 7.2 })
 }
@@ -609,6 +638,62 @@ eq('today range cost', today.stats.costNano, costNanoFor(flash, { input: 1000, r
   eq('failed catalog refresh keeps previous catalog price', failed.stats.costNano, refreshed.stats.costNano)
   eq('failed catalog refresh is flagged in snapshot metadata', failed.pricing.catalog.refreshError, true)
   eq('failed catalog refresh retains usable catalog stats', failed.pricing.catalog.pricedModels, 1)
+}
+
+// Live USD/CNY rate is refreshed alongside prices/catalog; repricing and fallback metadata follow it.
+{
+  const rateBookAt = (rate, fetchedAt = now - 1000) => ({
+    schemaVersion: 1, base: 'USD', quote: 'CNY', rate, source: 'test FX provider',
+    sourceUrl: 'https://example.invalid/usd-cny', observedAt: fetchedAt - 2000,
+    fetchedAt, expiresAt: fetchedAt + 6 * 60 * 60 * 1000,
+  })
+  const catalogBook = parseModelsDevCatalog({
+    'opencode-go': { models: { 'gpt-6-luna': { id: 'gpt-6-luna', name: 'GPT-6 Luna', cost: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125 } } } },
+  }, { fetchedAt: now - 1000 })
+  const cat = makeCatalog({ catalog: catalogBook })
+  const fx = makeFx({ rateBook: rateBookAt(6.7) })
+  const c = makeContext([
+    {
+      header: { id: 'session-live-fx', createdAt: days(2), cwd: 'C:\\work\\fx', origin: 'user', version: 4 },
+      events: [msg(1, days(1), 1, 1, 'opencode-go', 'gpt-6-luna', { inputTokens: 3, outputTokens: 9 })],
+    },
+  ])
+  apply(c.ctx, { pricing: makePricing().pricing, catalog: cat.catalog, fx: fx.service })
+  const snap = (await c.getJson('all')).json
+  check('FX service refreshed in parallel on startup', fx.calls() >= 1, 'calls=' + fx.calls())
+  eq('snapshot exposes live FX metadata', snap.pricing.fx.status + ':' + snap.pricing.fx.rate + ':' + snap.pricing.fx.source, 'fresh:6.7:test FX provider')
+  eq('snapshot catalog metadata uses live FX rate', snap.pricing.catalog.usdCnyRate, 6.7)
+  eq('non-DeepSeek cost uses live FX rate', snap.stats.costNano, Math.round((3 * 0.1 + 9 * 0.5) * 6.7 * 1000))
+  fx.setRateBook(rateBookAt(6.8, now - 500))
+  const fxCallsBeforeRefresh = fx.calls()
+  const repriced = (await c.getJson('all', true)).json
+  check('manual refresh refreshes FX service', fx.calls() > fxCallsBeforeRefresh, `${fxCallsBeforeRefresh} -> ${fx.calls()}`)
+  eq('FX change reprices non-DeepSeek samples', repriced.stats.costNano, Math.round((3 * 0.1 + 9 * 0.5) * 6.8 * 1000))
+  eq('repriced snapshot exposes updated FX rate', repriced.pricing.fx.rate, 6.8)
+  eq('repriced catalog metadata uses updated FX rate', repriced.pricing.catalog.usdCnyRate, 6.8)
+  const badge = (await c.call('GET', SNAPSHOT_ROUTE + '?range=all&view=badge')).body
+  eq('badge snapshot exposes FX metadata', JSON.parse(badge).pricing.fx.rate, 6.8)
+}
+
+// When no live FX rate is available and no cached rate exists, pricing falls back to 7.2 and marks it.
+{
+  const catalogBook = parseModelsDevCatalog({
+    'opencode-go': { models: { 'gpt-6-luna': { id: 'gpt-6-luna', name: 'GPT-6 Luna', cost: { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125 } } } },
+  }, { fetchedAt: now - 1000 })
+  const cat = makeCatalog({ catalog: catalogBook })
+  const fx = makeFx({ error: 'simulated FX outage' })
+  const c = makeContext([
+    {
+      header: { id: 'session-fx-fallback', createdAt: days(2), cwd: 'C:\\work\\fx', origin: 'user', version: 4 },
+      events: [msg(1, days(1), 1, 1, 'opencode-go', 'gpt-6-luna', { inputTokens: 3, outputTokens: 9 })],
+    },
+  ])
+  apply(c.ctx, { pricing: makePricing().pricing, catalog: cat.catalog, fx: fx.service })
+  const snap = (await c.getJson('all')).json
+  eq('FX outage falls back to 7.2', snap.pricing.fx.status + ':' + snap.pricing.fx.rate, 'fallback:7.2')
+  eq('FX outage fallback flags refresh error', snap.pricing.fx.refreshError, true)
+  eq('FX outage still prices catalog model at fallback rate', snap.stats.costNano, Math.round((3 * 0.1 + 9 * 0.5) * 7.2 * 1000))
+  eq('catalog metadata exposes fallback rate', snap.pricing.catalog.usdCnyRate, 7.2)
 }
 
 console.log(`host checks: ${checks - failures}/${checks} passed`)

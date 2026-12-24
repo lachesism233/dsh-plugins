@@ -18,6 +18,13 @@ export const MODEL_CATALOG_RETRY_MS = 5 * 60 * 1000
 export const MODEL_CATALOG_FETCH_TIMEOUT_MS = 20000
 export const MODEL_CATALOG_MAX_BYTES = 20 * 1024 * 1024
 export const DEFAULT_USD_CNY_RATE = 7.2
+export const FX_PRIMARY_URL = 'https://open.er-api.com/v6/latest/USD'
+export const FX_FALLBACK_URL = 'https://api.frankfurter.dev/v1/latest?base=USD&symbols=CNY'
+export const FX_SCHEMA_VERSION = 1
+export const FX_TTL_MS = 6 * 60 * 60 * 1000
+export const FX_RETRY_MS = 2 * 60 * 1000
+export const FX_FETCH_TIMEOUT_MS = 8000
+export const FX_MAX_BYTES = 64 * 1024
 
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]*-[a-z0-9._-]+$/i
@@ -81,13 +88,17 @@ function normalizeCatalogCost(raw) {
   return { input, output, cacheRead, cacheWrite, tiers }
 }
 
-export function resolveUsdCnyRate(env = process.env) {
+export function explicitUsdCnyRate(env = process.env) {
   const raw = env && env.DSH_USAGE_USD_CNY
   const value = Number(raw)
   return raw !== undefined && raw !== null && String(raw).trim() !== ''
     && Number.isFinite(value) && value > 0 && value <= 100
     ? value
-    : DEFAULT_USD_CNY_RATE
+    : null
+}
+
+export function resolveUsdCnyRate(env = process.env) {
+  return explicitUsdCnyRate(env) ?? DEFAULT_USD_CNY_RATE
 }
 
 export function parseModelsDevCatalog(value, options = {}) {
@@ -316,6 +327,227 @@ export function createModelCatalogService(options = {}) {
         errorAt = now()
         nextAttemptAt = errorAt + retryMs
         logger.warn?.('[local-usage-cost] model catalog refresh failed: ' + error)
+      }
+      return state()
+    })().finally(() => { inflight = null })
+    return inflight
+  }
+
+  function dispose() {
+    disposed = true
+    try { controller?.abort() } catch {}
+  }
+
+  return { ensureFresh, getState: state, dispose }
+}
+
+export function parseUsdCnyRatePayload(value, options = {}) {
+  let data = value
+  if (typeof value === 'string') {
+    try { data = JSON.parse(value) } catch { throw new Error('invalid exchange-rate JSON') }
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('exchange-rate payload must be an object')
+  const url = typeof options.url === 'string' && options.url ? options.url : FX_PRIMARY_URL
+  if (/open\.er-api\.com/i.test(url) && typeof data.result === 'string' && data.result !== 'success') {
+    throw new Error('exchange-rate provider returned ' + data.result)
+  }
+  if (typeof data.base_code === 'string' && data.base_code !== 'USD') throw new Error('exchange-rate base is not USD')
+  if (typeof data.base === 'string' && data.base !== 'USD') throw new Error('exchange-rate base is not USD')
+  const rate = data.rates && typeof data.rates === 'object' ? data.rates.CNY : undefined
+  if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) throw new Error('exchange-rate payload has no valid USD/CNY rate')
+  const fetchedAt = Number.isFinite(options.fetchedAt) ? options.fetchedAt : Date.now()
+  const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : FX_TTL_MS
+  let source = 'exchange-rate API'
+  let observedAt = fetchedAt
+  if (/open\.er-api\.com/i.test(url)) {
+    source = 'open.er-api.com'
+    const unix = nonNegativeNumber(data.time_last_update_unix)
+    if (unix !== undefined && unix > 0) observedAt = unix * 1000
+  } else if (/frankfurter/i.test(url)) {
+    source = 'frankfurter.dev (ECB)'
+    if (typeof data.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.date)) {
+      const parsed = Date.parse(data.date + 'T00:00:00Z')
+      if (Number.isFinite(parsed)) observedAt = parsed
+    }
+  } else if (/exchangerate-api\.com/i.test(url)) {
+    source = 'exchangerate-api.com'
+    const unix = nonNegativeNumber(data.time_last_updated)
+    if (unix !== undefined && unix > 0) observedAt = unix * 1000
+  } else {
+    try { source = new URL(url).hostname } catch {}
+  }
+  return {
+    schemaVersion: FX_SCHEMA_VERSION,
+    base: 'USD',
+    quote: 'CNY',
+    rate,
+    source,
+    sourceUrl: url,
+    observedAt,
+    fetchedAt,
+    expiresAt: fetchedAt + ttlMs,
+  }
+}
+
+function normalizeCachedRate(raw) {
+  if (!raw || typeof raw !== 'object' || raw.schemaVersion !== FX_SCHEMA_VERSION) return null
+  if (raw.base !== 'USD' || raw.quote !== 'CNY') return null
+  if (typeof raw.rate !== 'number' || !Number.isFinite(raw.rate) || raw.rate <= 0) return null
+  if (!Number.isFinite(raw.fetchedAt) || !Number.isFinite(raw.expiresAt) || raw.expiresAt <= raw.fetchedAt) return null
+  return {
+    schemaVersion: FX_SCHEMA_VERSION,
+    base: 'USD',
+    quote: 'CNY',
+    rate: raw.rate,
+    source: typeof raw.source === 'string' && raw.source ? raw.source : 'exchange-rate cache',
+    sourceUrl: typeof raw.sourceUrl === 'string' ? raw.sourceUrl : null,
+    observedAt: Number.isFinite(raw.observedAt) ? raw.observedAt : raw.fetchedAt,
+    fetchedAt: raw.fetchedAt,
+    expiresAt: raw.expiresAt,
+  }
+}
+
+export function defaultExchangeRateCachePath(env = process.env) {
+  const home = env && env.DSH_HOME ? env.DSH_HOME : path.join(os.homedir(), '.dsh')
+  return path.join(home, 'cache', 'dsh-usage-cost', 'usd-cny-rate.json')
+}
+
+export function exchangeRateView(state, now = Date.now()) {
+  const book = state && state.rateBook ? state.rateBook : null
+  const status = state && state.status
+    ? state.status
+    : (!book ? 'unavailable' : now < book.expiresAt ? 'fresh' : 'stale')
+  return {
+    base: 'USD',
+    quote: 'CNY',
+    status,
+    rate: book ? book.rate : null,
+    source: book ? book.source : null,
+    sourceUrl: book ? book.sourceUrl : null,
+    observedAt: book ? book.observedAt : null,
+    fetchedAt: book ? book.fetchedAt : null,
+    expiresAt: book ? book.expiresAt : null,
+    ttlMs: book ? book.expiresAt - book.fetchedAt : (state && state.ttlMs) || FX_TTL_MS,
+    refreshError: Boolean(state && state.error),
+    errorAt: state && state.errorAt ? state.errorAt : null,
+  }
+}
+
+export function createExchangeRateService(options = {}) {
+  const fetchImpl = options.fetchImpl === undefined ? globalThis.fetch : options.fetchImpl
+  const now = typeof options.now === 'function' ? options.now : Date.now
+  const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : FX_TTL_MS
+  const retryMs = Number.isFinite(options.retryMs) && options.retryMs >= 0 ? options.retryMs : FX_RETRY_MS
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : FX_FETCH_TIMEOUT_MS
+  const maxBytes = Number.isFinite(options.maxBytes) && options.maxBytes > 0 ? options.maxBytes : FX_MAX_BYTES
+  const cachePath = options.cachePath === undefined ? defaultExchangeRateCachePath() : options.cachePath
+  const logger = options.logger || console
+  const urls = (Array.isArray(options.urls) && options.urls.length > 0 ? options.urls : [FX_PRIMARY_URL, FX_FALLBACK_URL])
+    .filter((url) => typeof url === 'string' && url)
+
+  let rateBook = null
+  let loaded = false
+  let loadPromise = null
+  let inflight = null
+  let controller = null
+  let error = null
+  let errorAt = null
+  let nextAttemptAt = 0
+  let disposed = false
+
+  function state() {
+    const at = now()
+    const status = !rateBook ? 'unavailable' : at < rateBook.expiresAt ? 'fresh' : 'stale'
+    return { rateBook, status, error, errorAt, ttlMs, fetching: Boolean(inflight) }
+  }
+
+  async function loadCache() {
+    if (!cachePath) return
+    try {
+      const text = await fs.readFile(cachePath, 'utf8')
+      const cached = normalizeCachedRate(JSON.parse(text))
+      if (cached) rateBook = cached
+    } catch {}
+  }
+
+  async function ensureLoaded() {
+    if (loaded) return
+    if (!loadPromise) loadPromise = loadCache().finally(() => { loaded = true })
+    await loadPromise
+  }
+
+  async function saveCache(value) {
+    if (!cachePath) return
+    await fs.mkdir(path.dirname(cachePath), { recursive: true })
+    const temp = cachePath + '.tmp-' + process.pid
+    try {
+      await fs.writeFile(temp, JSON.stringify(value), 'utf8')
+      await fs.rename(temp, cachePath)
+    } catch (err) {
+      try { await fs.unlink(temp) } catch {}
+      throw err
+    }
+  }
+
+  async function fetchRateBook() {
+    if (typeof fetchImpl !== 'function') throw new Error('fetch unavailable')
+    if (urls.length === 0) throw new Error('no exchange-rate endpoints configured')
+    let lastError = null
+    for (const url of urls) {
+      const localController = typeof AbortController === 'function' ? new AbortController() : null
+      controller = localController
+      const timer = localController ? setTimeout(() => localController.abort(), timeoutMs) : null
+      try {
+        const response = await fetchImpl(url, {
+          method: 'GET',
+          redirect: 'follow',
+          headers: { Accept: 'application/json', 'User-Agent': 'dsh-usage-cost/0.12.0' },
+          signal: localController ? localController.signal : undefined,
+        })
+        if (!response || !response.ok) throw new Error('HTTP ' + (response ? response.status : 'error'))
+        const declared = Number(response.headers && typeof response.headers.get === 'function' ? response.headers.get('content-length') : NaN)
+        if (Number.isFinite(declared) && declared > maxBytes) throw new Error('exchange-rate response too large')
+        const text = await response.text()
+        if (typeof text !== 'string' || !text) throw new Error('empty exchange-rate response')
+        if (text.length > maxBytes) throw new Error('exchange-rate response too large')
+        return parseUsdCnyRatePayload(text, { url, fetchedAt: now(), ttlMs })
+      } catch (err) {
+        lastError = err
+      } finally {
+        if (timer) clearTimeout(timer)
+        if (controller === localController) controller = null
+      }
+    }
+    throw lastError || new Error('exchange-rate fetch failed')
+  }
+
+  async function ensureFresh(optionsArg = {}) {
+    await ensureLoaded()
+    if (disposed) return state()
+    const at = now()
+    const force = optionsArg.force === true
+    if (!force) {
+      if (rateBook && at < rateBook.expiresAt) return state()
+      if (at < nextAttemptAt) return state()
+    }
+    if (inflight) return inflight
+    inflight = (async () => {
+      try {
+        const fetched = await fetchRateBook()
+        rateBook = fetched
+        error = null
+        errorAt = null
+        nextAttemptAt = 0
+        try {
+          await saveCache(fetched)
+        } catch (err) {
+          logger.warn?.('[local-usage-cost] exchange-rate cache write failed: ' + (err && err.message ? err.message : String(err)))
+        }
+      } catch (err) {
+        error = err && err.message ? err.message : String(err)
+        errorAt = now()
+        nextAttemptAt = errorAt + retryMs
+        logger.warn?.('[local-usage-cost] exchange-rate refresh failed: ' + error)
       }
       return state()
     })().finally(() => { inflight = null })

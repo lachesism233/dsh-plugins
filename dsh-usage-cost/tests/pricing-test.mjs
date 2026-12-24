@@ -5,17 +5,25 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_USD_CNY_RATE,
+  FX_FALLBACK_URL,
+  FX_PRIMARY_URL,
+  FX_RETRY_MS,
+  FX_TTL_MS,
   MODEL_CATALOG_RETRY_MS,
   MODEL_CATALOG_TTL_MS,
   MODEL_CATALOG_URL,
   PRICE_RETRY_MS,
   PRICE_TTL_MS,
   catalogView,
+  createExchangeRateService,
   createModelCatalogService,
   createPricingService,
+  exchangeRateView,
+  explicitUsdCnyRate,
   normalizeModelName,
   parseDeepSeekPricingMarkdown,
   parseModelsDevCatalog,
+  parseUsdCnyRatePayload,
   pricingView,
   resolveCatalogPrice,
   resolveModelPrice,
@@ -447,6 +455,126 @@ eq('forced catalog refresh bypasses fresh cache', catalogFetches, forcedBefore +
 catalogSvc.dispose()
 cachedSvc.dispose()
 await fs.rm(catalogTemp, { recursive: true, force: true })
+
+// Live USD/CNY exchange rate: payload parsing, primary/fallback endpoints, cache and failure behavior.
+eq('explicit FX override absent', explicitUsdCnyRate({}), null)
+eq('explicit FX override read', explicitUsdCnyRate({ DSH_USAGE_USD_CNY: '7.35' }), 7.35)
+eq('invalid explicit FX override ignored', explicitUsdCnyRate({ DSH_USAGE_USD_CNY: 'abc' }), null)
+eq('resolved FX default remains 7.2 without override', resolveUsdCnyRate({}), DEFAULT_USD_CNY_RATE)
+const openErPayload = JSON.stringify({
+  result: 'success', base_code: 'USD', time_last_update_unix: 1_798_070_000,
+  rates: { USD: 1, CNY: 6.711443 },
+})
+const openErBook = parseUsdCnyRatePayload(openErPayload, { url: FX_PRIMARY_URL, fetchedAt: 1_000, ttlMs: 60_000 })
+eq('open.er-api rate parsed', openErBook.rate, 6.711443)
+eq('open.er-api base/quote', openErBook.base + '/' + openErBook.quote, 'USD/CNY')
+eq('open.er-api source', openErBook.source, 'open.er-api.com')
+eq('open.er-api observed time from provider', openErBook.observedAt, 1_798_070_000_000)
+eq('FX book fetchedAt', openErBook.fetchedAt, 1_000)
+eq('FX book expiry follows TTL', openErBook.expiresAt, 61_000)
+eq('FX book schema version', openErBook.schemaVersion, 1)
+const frankfurtPayload = JSON.stringify({ amount: 1, base: 'USD', date: '2026-12-23', rates: { CNY: 6.703 } })
+const frankfurtBook = parseUsdCnyRatePayload(frankfurtPayload, { url: FX_FALLBACK_URL, fetchedAt: 2_000 })
+eq('frankfurter rate parsed', frankfurtBook.rate, 6.703)
+eq('frankfurter source', frankfurtBook.source, 'frankfurter.dev (ECB)')
+eq('frankfurter observed date parsed', frankfurtBook.observedAt, Date.parse('2026-12-23T00:00:00Z'))
+let fxInvalid = 0
+for (const bad of ['{bad', '{}', '{"base":"EUR","rates":{"CNY":7}}', '{"result":"error","rates":{"CNY":7}}', '{"base":"USD","rates":{"CNY":-1}}']) {
+  try { parseUsdCnyRatePayload(bad, { url: FX_PRIMARY_URL }) } catch { fxInvalid++ }
+}
+eq('FX parser rejects invalid payloads', fxInvalid, 5)
+const fxViewBase = exchangeRateView({ rateBook: openErBook, status: 'fresh', error: null, errorAt: null }, 2_000)
+eq('FX view fresh rate', fxViewBase.rate, 6.711443)
+eq('FX view source', fxViewBase.source, 'open.er-api.com')
+eq('FX view status', fxViewBase.status, 'fresh')
+eq('FX view refreshError false', fxViewBase.refreshError, false)
+
+const fxTemp = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-usage-cost-fx-'))
+const fxCache = path.join(fxTemp, 'usd-cny-rate.json')
+let fxClock = 1_000_000
+let fxCalls = []
+let fxPrimaryFails = false
+let fxFallbackFails = false
+let fxPrimaryRate = 6.711443
+let fxFallbackRate = 6.703
+const fxFetch = async (url) => {
+  fxCalls.push(url)
+  if (url === FX_PRIMARY_URL) {
+    if (fxPrimaryFails) throw new Error('simulated primary FX failure')
+    return { ok: true, status: 200, headers: { get: () => null }, async text() { return JSON.stringify({ result: 'success', base_code: 'USD', time_last_update_unix: Math.floor(fxClock / 1000), rates: { CNY: fxPrimaryRate } }) } }
+  }
+  if (url === FX_FALLBACK_URL) {
+    if (fxFallbackFails) throw new Error('simulated fallback FX failure')
+    return { ok: true, status: 200, headers: { get: () => null }, async text() { return JSON.stringify({ base: 'USD', date: '2026-12-23', rates: { CNY: fxFallbackRate } }) } }
+  }
+  throw new Error('unexpected FX endpoint ' + url)
+}
+const fxSvc = createExchangeRateService({ fetchImpl: fxFetch, cachePath: fxCache, now: () => fxClock, logger: { warn() {} } })
+eq('FX service initially unavailable', fxSvc.getState().status, 'unavailable')
+const firstFx = await fxSvc.ensureFresh()
+eq('FX service fetches primary once', fxCalls.length, 1)
+eq('FX service first call uses primary URL', fxCalls[0], FX_PRIMARY_URL)
+eq('FX service state fresh', firstFx.status, 'fresh')
+eq('FX service state rate', firstFx.rateBook.rate, 6.711443)
+const persistedFx = JSON.parse(await fs.readFile(fxCache, 'utf8'))
+eq('FX cache rate persisted', persistedFx.rate, 6.711443)
+eq('FX cache schema persisted', persistedFx.schemaVersion, 1)
+eq('FX cache expiry uses FX TTL', persistedFx.expiresAt, fxClock + FX_TTL_MS)
+const reuseFx = await fxSvc.ensureFresh()
+eq('fresh FX reused without fetch', fxCalls.length, 1)
+eq('fresh FX keeps book object', reuseFx.rateBook, firstFx.rateBook)
+let cachedFxFetches = 0
+const cachedFxSvc = createExchangeRateService({ cachePath: fxCache, now: () => fxClock, fetchImpl: async () => { cachedFxFetches += 1; throw new Error('must not fetch fresh FX cache') }, logger: { warn() {} } })
+const loadedFx = await cachedFxSvc.ensureFresh()
+eq('fresh FX cache survives restart without network', cachedFxFetches, 0)
+eq('cached FX rate loaded', loadedFx.rateBook.rate, 6.711443)
+
+fxCalls = []
+fxPrimaryFails = true
+const fallbackFx = await fxSvc.ensureFresh({ force: true })
+eq('FX force refresh bypasses fresh primary', fxCalls.join('|'), FX_PRIMARY_URL + '|' + FX_FALLBACK_URL)
+eq('FX fallback handles primary failure', fallbackFx.status, 'fresh')
+eq('FX fallback rate used', fallbackFx.rateBook.rate, 6.703)
+eq('FX fallback source recorded', fallbackFx.rateBook.source, 'frankfurter.dev (ECB)')
+eq('FX success clears previous error', fallbackFx.error, null)
+
+fxCalls = []
+fxFallbackFails = true
+fxClock += FX_TTL_MS + 1
+const failedFx = await fxSvc.ensureFresh()
+eq('FX expired refresh tries both endpoints', fxCalls.length, 2)
+eq('FX failure keeps stale rate', failedFx.status, 'stale')
+eq('FX failure retains previous rate', failedFx.rateBook.rate, 6.703)
+eq('FX failure records error', Boolean(failedFx.error), true)
+const fxFailedCount = fxCalls.length
+await fxSvc.ensureFresh()
+eq('FX retry respects cooldown', fxCalls.length, fxFailedCount)
+fxClock += FX_RETRY_MS + 1
+fxPrimaryFails = false
+fxFallbackFails = false
+fxPrimaryRate = 6.75
+const recoveredFx = await fxSvc.ensureFresh()
+eq('FX recovers after cooldown', recoveredFx.status, 'fresh')
+eq('FX recovered rate updated', recoveredFx.rateBook.rate, 6.75)
+eq('FX recovery clears error', recoveredFx.error, null)
+const fxForced = fxCalls.length
+await fxSvc.ensureFresh({ force: true })
+eq('forced FX refresh bypasses fresh cache', fxCalls.length, fxForced + 1)
+
+const noFxSvc = createExchangeRateService({
+  cachePath: null, fetchImpl: async () => { throw new Error('offline') }, logger: { warn() {} },
+})
+const noFx = await noFxSvc.ensureFresh()
+eq('FX unavailable without cache', noFx.status, 'unavailable')
+eq('FX unavailable has no rate', noFx.rateBook, null)
+eq('FX unavailable records error', Boolean(noFx.error), true)
+const noFxView = exchangeRateView(noFx, Date.now())
+eq('FX view unavailable rate null', noFxView.rate, null)
+eq('FX view unavailable status', noFxView.status, 'unavailable')
+fxSvc.dispose()
+cachedFxSvc.dispose()
+noFxSvc.dispose()
+await fs.rm(fxTemp, { recursive: true, force: true })
 
 console.log(`pricing checks: ${checks - failures}/${checks} passed`)
 if (failures > 0) { console.log('FAILURES', failures); process.exit(1) }

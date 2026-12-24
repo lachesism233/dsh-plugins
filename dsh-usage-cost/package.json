@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-usage-cost",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "private": true,
-  "description": "Local DSH usage ledger with official DeepSeek pricing plus models.dev catalog pricing for other models (USD→CNY), rolling 24-hour range with stable clock-aligned buckets, adaptive minute-to-week trend granularity with bar/smooth-line charts and keyboard navigation, compact cached snapshots, remembered range and chart choices, customizable sidebar badge, and detailed usage analytics",
+  "description": "Local DSH usage ledger with official DeepSeek pricing plus models.dev catalog pricing for other models at live USD/CNY exchange rates (fetched with prices, cached, with fallback/override), rolling 24-hour range with stable clock-aligned buckets, adaptive minute-to-week trend granularity with bar/smooth-line charts and keyboard navigation, compact cached snapshots, remembered range and chart choices, customizable sidebar badge, and detailed usage analytics",
   "type": "module",
   "exports": {
     ".": "./index.js",

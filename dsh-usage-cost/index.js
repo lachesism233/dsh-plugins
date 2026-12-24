@@ -9,11 +9,14 @@ import {
   createLedger,
 } from './ledger.js'
 import {
+  DEFAULT_USD_CNY_RATE,
   catalogView,
+  createExchangeRateService,
   createModelCatalogService,
   createPricingService,
+  exchangeRateView,
+  explicitUsdCnyRate,
   pricingView,
-  resolveUsdCnyRate,
 } from './pricing.js'
 
 export const inject = ['webServer', 'sessionQuery']
@@ -28,9 +31,10 @@ function messageOf(error) {
 export function apply(ctx, config = {}) {
   const pricing = config && config.pricing ? config.pricing : createPricingService()
   const catalog = config && config.catalog ? config.catalog : createModelCatalogService()
-  const usdCnyRate = Number.isFinite(config && config.usdCnyRate) && config.usdCnyRate > 0
-    ? config.usdCnyRate
-    : resolveUsdCnyRate()
+  const configuredRate = config && Number.isFinite(config.usdCnyRate) && config.usdCnyRate > 0 ? config.usdCnyRate : null
+  const envRate = explicitUsdCnyRate()
+  const fxOverrideRate = configuredRate ?? envRate
+  const fx = config && config.fx ? config.fx : (fxOverrideRate === null ? createExchangeRateService() : null)
   let ledgers = new Map()
   let ledgerPriceBook = null
   // Events seen during a scan, replayed after the ledger swap.
@@ -45,23 +49,67 @@ export function apply(ctx, config = {}) {
   let nextPriceId = 1
   const catalogIds = new WeakMap()
   let nextCatalogId = 1
+  const rateIds = new WeakMap()
+  let nextRateId = 1
   let combinedPriceBook = null
-  let combinedParts = { official: undefined, catalog: undefined, rate: NaN }
+  let combinedParts = { official: undefined, catalog: undefined, rate: NaN, fxKey: null }
+
+  function rateVersionOf(value) {
+    if (!value || typeof value !== 'object') return 0
+    let id = rateIds.get(value)
+    if (!id) {
+      id = nextRateId
+      nextRateId += 1
+      rateIds.set(value, id)
+    }
+    return id
+  }
+
+  function currentFx() {
+    if (fxOverrideRate !== null) {
+      return {
+        rate: fxOverrideRate,
+        key: 'override:' + fxOverrideRate,
+        meta: {
+          base: 'USD', quote: 'CNY', status: 'override', rate: fxOverrideRate,
+          source: configuredRate !== null ? 'config' : 'env',
+          sourceUrl: null, observedAt: null, fetchedAt: null, expiresAt: null,
+          ttlMs: null, refreshError: false, errorAt: null,
+        },
+      }
+    }
+    const state = fx.getState()
+    const view = exchangeRateView(state, Date.now())
+    if (view.rate !== null) {
+      return {
+        rate: view.rate,
+        key: 'fx:' + rateVersionOf(state.rateBook) + ':' + view.status + ':' + (view.refreshError ? 1 : 0) + ':' + (view.errorAt || 0),
+        meta: view,
+      }
+    }
+    return {
+      rate: DEFAULT_USD_CNY_RATE,
+      key: 'fallback:' + view.status + ':' + (view.errorAt || 0),
+      meta: { ...view, status: 'fallback', rate: DEFAULT_USD_CNY_RATE },
+    }
+  }
 
   function currentPriceBook() {
     const official = pricing.getState().book || null
     const catalogBook = catalog.getState().catalog || null
+    const fxNow = currentFx()
     if (combinedPriceBook
       && combinedParts.official === official
       && combinedParts.catalog === catalogBook
-      && combinedParts.rate === usdCnyRate) return combinedPriceBook
+      && combinedParts.rate === fxNow.rate
+      && combinedParts.fxKey === fxNow.key) return combinedPriceBook
     combinedPriceBook = {
       ...(official && typeof official === 'object' ? official : {}),
       models: Array.isArray(official && official.models) ? official.models : [],
       catalog: catalogBook,
-      usdCnyRate,
+      usdCnyRate: fxNow.rate,
     }
-    combinedParts = { official, catalog: catalogBook, rate: usdCnyRate }
+    combinedParts = { official, catalog: catalogBook, rate: fxNow.rate, fxKey: fxNow.key }
     return combinedPriceBook
   }
 
@@ -208,14 +256,20 @@ export function apply(ctx, config = {}) {
   }
 
   async function prepare({ forcePrice = false, rescan = false } = {}) {
-    await Promise.all([
+    const tasks = [
       Promise.resolve()
         .then(() => pricing.ensureFresh({ force: forcePrice }))
         .catch((error) => console.warn(`[local-usage-cost] pricing unavailable: ${messageOf(error)}`)),
       Promise.resolve()
         .then(() => catalog.ensureFresh({ force: forcePrice }))
         .catch((error) => console.warn(`[local-usage-cost] model catalog unavailable: ${messageOf(error)}`)),
-    ])
+    ]
+    if (fx) {
+      tasks.push(Promise.resolve()
+        .then(() => fx.ensureFresh({ force: forcePrice }))
+        .catch((error) => console.warn(`[local-usage-cost] exchange rate unavailable: ${messageOf(error)}`)))
+    }
+    await Promise.all(tasks)
     if (rescan) await startRebuild()
     await ensureLedgers()
   }
@@ -241,9 +295,11 @@ export function apply(ctx, config = {}) {
     const view = options.view === 'badge' ? 'badge' : 'full'
     const pState = pricing.getState()
     const cState = catalog.getState()
+    const fxNow = currentFx()
     const pricingMeta = () => ({
       ...pricingView(pState, now),
-      catalog: catalogView(cState, now, { usdCnyRate }),
+      catalog: catalogView(cState, now, { usdCnyRate: fxNow.rate }),
+      fx: fxNow.meta,
     })
     const build = () => (view === 'badge' ? buildBadgeSnapshot : buildSnapshot)(ledgers, {
       range,
@@ -257,7 +313,8 @@ export function apply(ctx, config = {}) {
     const key = [
       range, view, cacheRevision, priceVersionOf(pState.book),
       pState.status || '', pState.error ? 1 : 0, pState.errorAt || 0, dayKey,
-      catalogVersionOf(cState.catalog), cState.status || '', cState.error ? 1 : 0, cState.errorAt || 0, usdCnyRate,
+      catalogVersionOf(cState.catalog), cState.status || '', cState.error ? 1 : 0, cState.errorAt || 0,
+      fxNow.key, fxNow.rate,
     ].join('|')
     const cached = snapshotCache.get(key)
     if (cached) {
@@ -338,7 +395,8 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => () => {
     pricing.dispose?.()
     catalog.dispose?.()
-  }, 'local-usage-cost: pricing & model catalog')
+    fx?.dispose?.()
+  }, 'local-usage-cost: pricing, model catalog & exchange rate')
 
   void prepare()
 }

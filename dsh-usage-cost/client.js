@@ -195,9 +195,9 @@ window.__ModuleLoader__.load({
       'method.tokenTitle': 'Token 怎么算',
       'method.tokenBody': '与内置 tokenUsage 投影一致：取 assistant/message 的最终上报 usage；同一 (turn, step) 的采样互相替换，llm/retry-started 之后的重试另计。未缓存输入、缓存读取、缓存写入、输出互不重叠；reasoningTokens 已包含在输出中，不重复计费。同一 (turn, step) 的重复结算若四个桶完全相同，保留首次结算的时间与路线，不重算费用；缺少有效时间戳的用量样本不计入。',
       'method.costTitle': '费用怎么算',
-      'method.costBody': '优先按模型名精确匹配 DeepSeek 官方牌价表（人民币 / 百万 tokens，抓取并缓存 6 小时），再按事件发生时的北京时间时段逐次估算：工作日 9–12、14–18 点为高峰，其余时间、周末与法定节假日为空闲。官方表未匹配的模型按「提供方 + 模型名」匹配 models.dev 公共目录（美元 / 百万 tokens，支持按上下文阶梯价），再按 1 USD = {rate} CNY 折算成人民币估算（可用环境变量 DSH_USAGE_USD_CNY 覆盖）。阶梯阈值按单次样本的未缓存输入 + 缓存读取 + 缓存写入 Token 合计判断，严格大于阈值时启用。官方与目录均未匹配的模型标记为未定价且不计入费用，不套用其他模型价格。分叉会话从父会话继承的历史前缀不计费，但保留标题与模型上下文。这不是实际账单：通过 opencode-go 等渠道、订阅、折扣或不同缓存计费口径运行时，实际扣费可能不同。',
+      'method.costBody': '优先按模型名精确匹配 DeepSeek 官方牌价表（人民币 / 百万 tokens，抓取并缓存 6 小时），再按事件发生时的北京时间时段逐次估算：工作日 9–12、14–18 点为高峰，其余时间、周末与法定节假日为空闲。官方表未匹配的模型按「提供方 + 模型名」匹配 models.dev 公共目录（美元 / 百万 tokens，支持按上下文阶梯价），再按实时 USD→CNY 汇率折算成人民币估算（与官方牌价、目录一并抓取并缓存；默认回退 1 USD = {fallback} CNY，可用环境变量 DSH_USAGE_USD_CNY 固定覆盖）。阶梯阈值按单次样本的未缓存输入 + 缓存读取 + 缓存写入 Token 合计判断，严格大于阈值时启用。官方与目录均未匹配的模型标记为未定价且不计入费用，不套用其他模型价格。分叉会话从父会话继承的历史前缀不计费，但保留标题与模型上下文。这不是实际账单：通过 opencode-go 等渠道、订阅、折扣或不同缓存计费口径运行时，实际扣费可能不同。',
       'method.limitTitle': '已知限制',
-      'method.limitBody': '只统计当前 Host 观察到的会话日志：已删除的会话不参与，其他机器或其他 DSH_HOME 的会话不在范围内。2026 年法定节假日已内置；之后年份仅按周一至周五规则计算。DeepSeek 官方牌价每 6 小时过期并重抓，models.dev 目录每 24 小时重抓；过期或刷新失败时沿用上次成功缓存并标记过期，首次无缓存且抓取失败时对应模型显示为未定价（费用显示 — 或 ≥）。models.dev 价格是第三方公共目录的美元标价，汇率、渠道折扣或计费方式变化都会造成偏差。历史费用按当前牌价重算，不代表历史实际扣款。时间戳晚于当前时间的用量样本暂不计入，待时间到达后自然出现。',
+      'method.limitBody': '只统计当前 Host 观察到的会话日志：已删除的会话不参与，其他机器或其他 DSH_HOME 的会话不在范围内。2026 年法定节假日已内置；之后年份仅按周一至周五规则计算。DeepSeek 官方牌价与实时汇率每 6 小时过期并重抓，models.dev 目录每 24 小时重抓；过期或刷新失败时沿用上次成功缓存并标记过期，首次无缓存且抓取失败时对应模型显示为未定价（费用显示 — 或 ≥），汇率无缓存时回退 7.2。实时汇率来自公开接口（主源 open.er-api.com，失败时尝试 frankfurter.dev 的 ECB 参考汇率），并非银行成交价；接口更新频率、汇率波动、渠道折扣或计费方式变化都会造成偏差。models.dev 价格是第三方公共目录的美元标价。历史费用按当前牌价、目录与汇率重算，不代表历史实际扣款。时间戳晚于当前时间的用量样本暂不计入，待时间到达后自然出现。',
       'method.priceTitle': 'DeepSeek 官方牌价（CNY / 百万 tokens；空闲 / 高峰）',
       'method.catalogTitle': '其他模型目录（models.dev）',
       'method.catalogSummary': '非 DeepSeek 模型按“提供方 + 模型名”匹配 models.dev 公共目录（当前 {models} 个已定价模型，{providers} 个提供方）；目录以美元 / 百万 tokens 标价，并按 1 USD = {rate} CNY 折算为人民币估算。',
@@ -205,6 +205,12 @@ window.__ModuleLoader__.load({
       'method.catalogStale': '目录缓存已过期且刷新失败，沿用 {time} 抓取的目录价。',
       'method.catalogRefreshError': '目录最近一次刷新失败，继续使用 {time} 抓取的目录价。',
       'method.catalogUnavailable': '目录尚不可用；非 DeepSeek 模型暂按未定价处理，可点「刷新」重试。',
+      'method.fxTitle': '美元 → 人民币汇率（USD/CNY）',
+      'method.fxFresh': '实时汇率：1 USD = {rate} CNY（来源：{source}；数据时间 {observed}，抓取于 {time}；缓存至 {expires}，有效期 6 小时）。刷新按钮会与牌价 / 目录同时强制重抓。',
+      'method.fxRefreshError': '汇率最近一次刷新失败，继续使用 {time} 抓取的 1 USD = {rate} CNY（来源：{source}）。',
+      'method.fxStale': '汇率缓存已过期且刷新失败，沿用 {time} 抓取的 1 USD = {rate} CNY（来源：{source}）；自动重试间隔 2 分钟。',
+      'method.fxFallback': '尚未取得实时汇率，暂按 1 USD = {rate} CNY 回退估算；下次成功刷新后自动重算。',
+      'method.fxOverride': '当前使用手动固定汇率 1 USD = {rate} CNY（来源：{source}）；显式覆盖时不会请求实时汇率接口。',
       'method.model': '模型',
       'method.version': '版本',
       'method.hit': '缓存命中',
@@ -435,9 +441,9 @@ window.__ModuleLoader__.load({
       'method.tokenTitle': 'How tokens are counted',
       'method.tokenBody': 'Matches the shipped tokenUsage projection: the final reported usage of assistant/message wins; samples for the same (turn, step) replace one another, while a retry after llm/retry-started is counted separately. Uncached input, cache read, cache write, and output are disjoint buckets; reasoningTokens sit inside output and are not counted twice. A repeated settlement with the same four buckets keeps the first timestamp, route and cost; samples without a valid timestamp are not counted.',
       'method.costTitle': 'How cost is estimated',
-      'method.costBody': 'Samples are first matched by exact model name to the official DeepSeek rate table (CNY per million tokens, fetched and cached for 6 hours) and priced for their Beijing-time window: weekdays 09:00–12:00 and 14:00–18:00 are peak; all other hours, weekends, and statutory holidays are off-peak. Models without an official DeepSeek match are looked up by “provider + model” in the public models.dev catalog (USD per million tokens, including context-tier pricing) and converted at 1 USD = {rate} CNY for an RMB estimate (override with the DSH_USAGE_USD_CNY environment variable). A context tier applies when the sample’s uncached input + cache read + cache write tokens strictly exceed its threshold. Models absent from both sources are marked unpriced and excluded from cost instead of borrowing another model’s rates. A forked session’s inherited parent prefix is not billed again, while its inherited title and model context are kept. This is not an actual bill: third-party routes such as opencode-go, subscriptions, discounts, or different cache billing rules may charge differently.',
+      'method.costBody': 'Samples are first matched by exact model name to the official DeepSeek rate table (CNY per million tokens, fetched and cached for 6 hours) and priced for their Beijing-time window: weekdays 09:00–12:00 and 14:00–18:00 are peak; all other hours, weekends, and statutory holidays are off-peak. Models without an official DeepSeek match are looked up by “provider + model” in the public models.dev catalog (USD per million tokens, including context-tier pricing) and converted at the live USD→CNY exchange rate for an RMB estimate (fetched and cached alongside official rates and the catalog; falls back to 1 USD = {fallback} CNY, while DSH_USAGE_USD_CNY pins a fixed override). A context tier applies when the sample’s uncached input + cache read + cache write tokens strictly exceed its threshold. Models absent from both sources are marked unpriced and excluded from cost instead of borrowing another model’s rates. A forked session’s inherited parent prefix is not billed again, while its inherited title and model context are kept. This is not an actual bill: third-party routes such as opencode-go, subscriptions, discounts, or different cache billing rules may charge differently.',
       'method.limitTitle': 'Known limits',
-      'method.limitBody': 'Only logs observable by this Host are counted: deleted sessions do not participate, and other machines or DSH_HOME locations are out of scope. Statutory holidays for 2026 are built in; later years follow the Monday–Friday rule only. DeepSeek official rates expire and are re-fetched every 6 hours; the models.dev catalog is refreshed every 24 hours. On expiry or failed refresh the last successful cache is kept and marked stale; with no cache and a failed fetch the affected models are unpriced (cost shows — or ≥). models.dev prices are third-party public USD list prices: exchange-rate, channel-discount, or billing-rule differences can cause drift. Historical usage is repriced at current rates, not at what was actually charged in the past. Usage samples timestamped after the current time are excluded until that time arrives.',
+      'method.limitBody': 'Only logs observable by this Host are counted: deleted sessions do not participate, and other machines or DSH_HOME locations are out of scope. Statutory holidays for 2026 are built in; later years follow the Monday–Friday rule only. DeepSeek official rates and the live exchange rate expire and are re-fetched every 6 hours; the models.dev catalog is refreshed every 24 hours. On expiry or failed refresh the last successful cache is kept and marked stale; with no cache and a failed fetch the affected models are unpriced (cost shows — or ≥), and the exchange rate falls back to 7.2 when unavailable. The live rate comes from public endpoints (primary open.er-api.com, with frankfurter.dev ECB reference rates as fallback) and is not a bank transaction rate; provider update cadence, FX moves, channel discounts, or billing-rule differences can cause drift. models.dev prices are third-party public USD list prices. Historical usage is repriced at current rates, catalog prices, and the current exchange rate, not at what was actually charged in the past. Usage samples timestamped after the current time are excluded until that time arrives.',
       'method.priceTitle': 'DeepSeek official rates (CNY / 1M tokens; off-peak / peak)',
       'method.catalogTitle': 'Other model catalog (models.dev)',
       'method.catalogSummary': 'Non-DeepSeek models are matched by “provider + model” in the public models.dev catalog ({models} priced models across {providers} providers); catalog prices are USD per million tokens and converted at 1 USD = {rate} CNY for an RMB estimate.',
@@ -445,6 +451,12 @@ window.__ModuleLoader__.load({
       'method.catalogStale': 'The catalog cache expired and refresh failed; using catalog prices fetched {time}.',
       'method.catalogRefreshError': 'The last catalog refresh failed; still using catalog prices fetched {time}.',
       'method.catalogUnavailable': 'The catalog is not available yet; non-DeepSeek models are treated as unpriced until the next successful refresh.',
+      'method.fxTitle': 'US dollar → Chinese yuan exchange rate (USD/CNY)',
+      'method.fxFresh': 'Live rate: 1 USD = {rate} CNY (source: {source}; data time {observed}, fetched {time}; cached until {expires}, 6-hour TTL). Refresh re-fetches the rate together with prices and the catalog.',
+      'method.fxRefreshError': 'The last exchange-rate refresh failed; still using 1 USD = {rate} CNY fetched {time} (source: {source}).',
+      'method.fxStale': 'The exchange-rate cache expired and refresh failed; using 1 USD = {rate} CNY fetched {time} (source: {source}); automatic retry is 2 minutes.',
+      'method.fxFallback': 'No live exchange rate is available yet; estimating with the fallback 1 USD = {rate} CNY until the next successful refresh.',
+      'method.fxOverride': 'A fixed manual exchange rate is active: 1 USD = {rate} CNY (source: {source}); live FX endpoints are not requested while an explicit override is set.',
       'method.model': 'Model',
       'method.version': 'Version',
       'method.hit': 'Cache hit',
@@ -2649,7 +2661,9 @@ window.__ModuleLoader__.load({
       if (!pricing) return null
       const models = Array.isArray(pricing.models) ? pricing.models : []
       const catalog = pricing.catalog && typeof pricing.catalog === 'object' ? pricing.catalog : null
-      const catalogRate = catalog && Number.isFinite(catalog.usdCnyRate) && catalog.usdCnyRate > 0 ? catalog.usdCnyRate : 7.2
+      const fx = pricing.fx && typeof pricing.fx === 'object' ? pricing.fx : null
+      const fxRate = fx && Number.isFinite(fx.rate) && fx.rate > 0 ? fx.rate : null
+      const catalogRate = fxRate ?? (catalog && Number.isFinite(catalog.usdCnyRate) && catalog.usdCnyRate > 0 ? catalog.usdCnyRate : 7.2)
       const statusNote = pricing.status === 'unavailable'
         ? t('method.unavailable')
         : pricing.status === 'stale'
@@ -2666,6 +2680,27 @@ window.__ModuleLoader__.load({
           time: formatDateTime(catalog.fetchedAt), expires: formatDateTime(catalog.expiresAt), url: catalog.sourceUrl || 'models.dev',
         })
       }
+      let fxNote = ''
+      if (fx) {
+        const rate = String(fxRate ?? 7.2)
+        const source = fx.source || '—'
+        if (fx.status === 'override') {
+          fxNote = t('method.fxOverride', {
+            rate, source: fx.source === 'env' ? 'DSH_USAGE_USD_CNY' : fx.source === 'config' ? 'config' : source,
+          })
+        } else if (fx.status === 'fallback' || fxRate === null) {
+          fxNote = t('method.fxFallback', { rate })
+        } else if (fx.status === 'stale') {
+          fxNote = t('method.fxStale', { time: formatDateTime(fx.fetchedAt), rate, source })
+        } else if (fx.refreshError) {
+          fxNote = t('method.fxRefreshError', { time: formatDateTime(fx.fetchedAt), rate, source })
+        } else {
+          fxNote = t('method.fxFresh', {
+            rate, source, observed: formatDateTime(fx.observedAt || fx.fetchedAt),
+            time: formatDateTime(fx.fetchedAt), expires: formatDateTime(fx.expiresAt),
+          })
+        }
+      }
       return h('details', { className: 'luc-card luc-method' },
         h('summary', { className: 'luc-method-summary' },
           h('span', { className: 'luc-method-summary-text' }, h('span', { className: 'luc-method-chev', 'aria-hidden': true }, '›'), t('method.summary')),
@@ -2674,7 +2709,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'luc-method-grid' },
             h('section', null, h('h3', { className: 'luc-method-h' }, t('method.sourceTitle')), h('p', { className: 'luc-method-p' }, t('method.sourceBody'))),
             h('section', null, h('h3', { className: 'luc-method-h' }, t('method.tokenTitle')), h('p', { className: 'luc-method-p' }, t('method.tokenBody'))),
-            h('section', null, h('h3', { className: 'luc-method-h' }, t('method.costTitle')), h('p', { className: 'luc-method-p' }, t('method.costBody', { rate: String(catalogRate) }))),
+            h('section', null, h('h3', { className: 'luc-method-h' }, t('method.costTitle')), h('p', { className: 'luc-method-p' }, t('method.costBody', { fallback: '7.2' }))),
             h('section', null, h('h3', { className: 'luc-method-h' }, t('method.limitTitle')), h('p', { className: 'luc-method-p' }, t('method.limitBody')))),
           h('div', { className: 'luc-price-wrap' },
             h('h3', { className: 'luc-method-h' }, t('method.priceTitle')),
@@ -2705,6 +2740,11 @@ window.__ModuleLoader__.load({
                   models: String(catalog.pricedModels || 0), providers: String(catalog.providerCount || 0), rate: String(catalogRate),
                 })),
                 h('p', { className: 'luc-method-p luc-pricing-status' }, catalogNote))
+              : null,
+            fx
+              ? h('div', { className: 'luc-method-fx', 'data-luc-fx': fx.status || '' },
+                h('h3', { className: 'luc-method-h' }, t('method.fxTitle')),
+                h('p', { className: 'luc-method-p luc-pricing-status' }, fxNote))
               : null),
           h('div', { className: 'luc-method-foot' },
             pricing.fetchedAt && pricing.expiresAt
@@ -3209,6 +3249,7 @@ html[data-platform='darwin'] .luc-header { padding-top: calc(28px + var(--dsh-fr
 .luc-price-table th, .luc-price-table td { padding: 6px 12px 6px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); text-align: left; white-space: nowrap; }
 .luc-price-table th { color: var(--luc-text-tertiary); font-size: 11px; font-weight: 500; }
 .luc-method-catalog { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--dsw-alias-border-l1); }
+.luc-method-fx { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--dsw-alias-border-l1); }
 .luc-price-table tbody th { color: var(--dsw-alias-label-primary); font-weight: 600; }
 .luc-price-table tbody th { white-space: normal; }
 .luc-price-version { color: var(--luc-text-tertiary); font-size: 10px; line-height: 14px; font-weight: 400; }
