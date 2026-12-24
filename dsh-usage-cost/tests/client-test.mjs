@@ -262,6 +262,37 @@ async function typeInput(app, input, value) {
   })
 }
 
+let fakeResizeObservers = []
+let fakeResizeWidth = 960
+const NativeResizeObserver = dom.window.ResizeObserver
+function installResizeObserver() {
+  fakeResizeObservers = []
+  fakeResizeWidth = 960
+  dom.window.ResizeObserver = class FakeResizeObserver {
+    constructor(callback) {
+      this.callback = callback
+      this.disconnected = false
+      fakeResizeObservers.push(this)
+    }
+    observe() { this.callback([{ contentRect: { width: fakeResizeWidth } }]) }
+    unobserve() {}
+    disconnect() { this.disconnected = true }
+  }
+}
+function uninstallResizeObserver() {
+  dom.window.ResizeObserver = NativeResizeObserver
+  fakeResizeObservers = []
+}
+async function resizeChart(width) {
+  fakeResizeWidth = width
+  await act(async () => {
+    for (const observer of fakeResizeObservers.slice()) {
+      if (!observer.disconnected) observer.callback([{ contentRect: { width } }])
+    }
+    await delay(30)
+  })
+}
+
 async function cleanupApp(app) {
   for (const { root, container } of app.roots) {
     await act(async () => { root.unmount() })
@@ -539,39 +570,37 @@ const all = snaps.all
   check('switching range requests range=today', app.fetchCalls.some((c) => c.url.endsWith('range=today')))
   eq('range today active state', rangeToday.getAttribute('aria-pressed'), 'true')
   check('today range summary shows today for start and end', root.querySelector('.luc-toolbar-range').textContent.includes(snaps.today.range.startDate) && root.querySelector('.luc-toolbar-range').textContent.includes(snaps.today.range.endDate) && snaps.today.range.startDate === snaps.today.range.endDate)
-  eq('today snapshot provides 24 hourly buckets', snaps.today.hourly.length, 24)
+  check('today snapshot provides sparse hour and minute buckets', snaps.today.hours.length > 0 && snaps.today.minutes.length > 0)
   if (snaps.today.stats.requests > 0) {
     eq('today total cost rendered', root.querySelector('.luc-hero-value').textContent, yuan(snaps.today.stats.costNano))
     eq('today table rows match snapshot', root.querySelectorAll('.luc-table-row').length, snaps.today.sessions.length)
     const todayBars = Array.from(root.querySelectorAll('.luc-trend-card .luc-bar-col'))
-    eq('today chart is split into 24 hourly bars instead of one daily bar', todayBars.length, 24)
-    check('today bars expose hours 00–23 in order', todayBars.every((bar, index) => bar.getAttribute('data-hour') === String(index) && !bar.hasAttribute('data-date')))
+    eq('today chart adapts to 30-minute buckets at the fallback chart width', root.querySelector('.luc-trend-card').getAttribute('data-grain'), '30')
+    eq('today chart renders 48 half-hour bars', todayBars.length, 48)
+    check('today bars are ordered by start time without fixed day labels', todayBars.every((bar, index) => Number(bar.getAttribute('data-start')) > (index > 0 ? Number(todayBars[index - 1].getAttribute('data-start')) : 0)) && todayBars.every((bar) => !bar.hasAttribute('data-date')))
     const todayChartText = textOf(root.querySelector('.luc-trend-card'))
-    check('today hourly chart shows hour labels including first and last', todayChartText.includes('00:00') && todayChartText.includes('23:00') && todayChartText.includes('12:00'))
-    check('today chart subtitle switches to hourly wording', textOf(root.querySelector('.luc-trend-card .luc-card-sub')).includes('逐小时汇总'), textOf(root.querySelector('.luc-trend-card .luc-card-sub')))
-    check('today hourly chart is described as hourly', root.querySelector('.luc-trend-card .luc-chart-plot').getAttribute('aria-label').includes('小时柱状图') && root.querySelector('.luc-trend-card .luc-chart-plot').getAttribute('aria-label').includes('24 小时'), root.querySelector('.luc-trend-card .luc-chart-plot').getAttribute('aria-label'))
-    const peakHour = snaps.today.hourly.reduce((best, entry) => best === null || entry.costNano > best.costNano ? entry : best, null)
-    const peakLabel = String(peakHour.hour).padStart(2, '0') + ':00–' + (peakHour.hour === 23 ? '24:00' : String(peakHour.hour + 1).padStart(2, '0') + ':00')
-    check('today readout defaults to the cost peak hour', textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值') && textOf(root.querySelector('.luc-chart-readout')).includes(snaps.today.range.endDate) && textOf(root.querySelector('.luc-chart-readout')).includes(peakLabel), textOf(root.querySelector('.luc-chart-readout')))
+    check('today chart shows adaptive half-hour labels including first and last', todayChartText.includes('00:00') && todayChartText.includes('23:30') && todayChartText.includes('12:00'))
+    check('today chart subtitle names the 30-minute grain', textOf(root.querySelector('.luc-trend-card .luc-card-sub')).includes('每 30 分钟汇总'), textOf(root.querySelector('.luc-trend-card .luc-card-sub')))
+    const todayAria = root.querySelector('.luc-trend-card .luc-chart-plot').getAttribute('aria-label')
+    check('today chart aria describes adaptive grain, chart kind and count', todayAria.includes('费用 柱状图') && todayAria.includes('30 分钟') && todayAria.includes('48 个时段'), todayAria)
+    const todayReadout = textOf(root.querySelector('.luc-chart-readout'))
+    check('today readout defaults to peak half-hour bucket', todayReadout.startsWith('峰值') && todayReadout.includes(snaps.today.range.endDate) && /\d{2}:\d{2}–\d{2}:\d{2}/.test(todayReadout), todayReadout)
     const todayFooter = textOf(root.querySelector('.luc-chart-footer'))
-    check('today footer uses hourly average and peak hour', todayFooter.includes('小时均') && todayFooter.includes('24 小时') && todayFooter.includes('峰值时段') && todayFooter.includes(peakLabel), todayFooter)
-    const otherHour = snaps.today.hourly.find((entry) => entry.hour !== peakHour.hour && entry.requests > 0) || snaps.today.hourly.find((entry) => entry.hour !== peakHour.hour)
-    const otherBar = todayBars[otherHour.hour]
-    const otherLabel = String(otherHour.hour).padStart(2, '0') + ':00–' + (otherHour.hour === 23 ? '24:00' : String(otherHour.hour + 1).padStart(2, '0') + ':00')
+    check('today footer uses bucket average and peak bucket wording', todayFooter.includes('时段均') && todayFooter.includes('48 个时段') && todayFooter.includes('峰值时段') && todayFooter.includes(yuan(snaps.today.stats.costNano / 48)), todayFooter)
+    const otherBar = todayBars.find((bar) => !bar.classList.contains('luc-bar-col-active'))
+    const otherRange = (otherBar.getAttribute('aria-label').match(/\d{2}:\d{2}–\d{2}:\d{2}/) || [''])[0]
     await hover(app, otherBar)
-    check('hovering an hourly bar updates the readout to that hour', !textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值') && textOf(root.querySelector('.luc-chart-readout')).includes(otherLabel), textOf(root.querySelector('.luc-chart-readout')))
+    check('hovering a half-hour bar updates the readout to that bucket', !textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值') && textOf(root.querySelector('.luc-chart-readout')).includes(otherRange), textOf(root.querySelector('.luc-chart-readout')))
     await hover(app, otherBar, 'mouseout')
-    check('leaving an hourly bar restores the peak hour readout', textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值'))
-    await click(app, todayBars[otherHour.hour])
-    check('clicking an hourly bar pins it', todayBars[otherHour.hour].getAttribute('aria-pressed') === 'true' && textOf(root.querySelector('.luc-chart-readout')).startsWith('已固定'), textOf(root.querySelector('.luc-chart-readout')))
-    await click(app, todayBars[otherHour.hour])
-    const tokenPeakHour = snaps.today.hourly.reduce((best, entry) => best === null || entry.tokens > best.tokens ? entry : best, null)
-    const tokenPeakLabel = String(tokenPeakHour.hour).padStart(2, '0') + ':00–' + (tokenPeakHour.hour === 23 ? '24:00' : String(tokenPeakHour.hour + 1).padStart(2, '0') + ':00')
+    check('leaving a half-hour bar restores the peak readout', textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值'))
+    await click(app, otherBar)
+    check('clicking a half-hour bar pins it', otherBar.getAttribute('aria-pressed') === 'true' && textOf(root.querySelector('.luc-chart-readout')).startsWith('已固定'), textOf(root.querySelector('.luc-chart-readout')))
+    await click(app, otherBar)
     await click(app, btnText(root.querySelector('.luc-trend-card'), '.luc-seg-btn', 'Token'))
     const tokenHourFooter = textOf(root.querySelector('.luc-chart-footer'))
-    check('today token mode footer uses hourly token average and token peak hour', tokenHourFooter.includes(`小时均 ${compact(snaps.today.stats.tokens.totalTokens / 24)} tok`) && tokenHourFooter.includes(`峰值时段 ${tokenPeakLabel} · ${compact(tokenPeakHour.tokens)} tok`) && !tokenHourFooter.includes('¥'), tokenHourFooter)
-    check('today token mode readout defaults to the token peak hour', textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值') && textOf(root.querySelector('.luc-chart-readout')).includes(tokenPeakLabel), textOf(root.querySelector('.luc-chart-readout')))
-    eq('today token bars all use token styling', root.querySelectorAll('.luc-trend-card .luc-bar-token').length, 24)
+    check('today token mode footer uses adaptive bucket average and peak bucket', tokenHourFooter.includes(`时段均 ${compact(snaps.today.stats.tokens.totalTokens / 48)} tok`) && tokenHourFooter.includes('峰值时段') && !tokenHourFooter.includes('¥'), tokenHourFooter)
+    check('today token mode readout defaults to the token peak bucket', textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值') && /\d{2}:\d{2}–\d{2}:\d{2}/.test(textOf(root.querySelector('.luc-chart-readout'))), textOf(root.querySelector('.luc-chart-readout')))
+    eq('today token bars all use token styling', root.querySelectorAll('.luc-trend-card .luc-bar-token').length, 48)
     await click(app, btnText(root.querySelector('.luc-trend-card'), '.luc-seg-btn', '费用'))
   } else {
     check('today empty state renders when no usage recorded today', textOf(root.querySelector('.luc-empty-card')).includes('这段时间还没有用量记录'))
@@ -584,15 +613,18 @@ const all = snaps.all
   eq('range 7d active state', range7.getAttribute('aria-pressed'), 'true')
   eq('7d total cost rendered', root.querySelector('.luc-hero-value').textContent, yuan(snaps['7d'].stats.costNano))
   eq('7d table rows match snapshot', root.querySelectorAll('.luc-table-row').length, snaps['7d'].sessions.length)
-  eq('7d chart bars = 7 days', root.querySelectorAll('.luc-bar-col').length, 7)
-  check('7d chart returns to daily wording and bars', textOf(root.querySelector('.luc-trend-card .luc-card-sub')).includes('自然日汇总') && root.querySelectorAll('.luc-trend-card .luc-bar-col[data-date]').length === 7)
+  eq('7d chart adapts to 2-hour buckets at the fallback chart width', root.querySelector('.luc-trend-card').getAttribute('data-grain'), '120')
+  eq('7d chart renders 84 two-hour bars', root.querySelectorAll('.luc-trend-card .luc-bar-col').length, 84)
+  check('7d chart subtitle names the 2-hour grain and bars are timestamped', textOf(root.querySelector('.luc-trend-card .luc-card-sub')).includes('每 2 小时汇总') && root.querySelectorAll('.luc-trend-card .luc-bar-col[data-start]').length === 84)
   check('7d range summary updated', root.querySelector('.luc-toolbar-range').textContent.includes(snaps['7d'].range.startDate))
   const range30 = btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', '近 30 天')
   await click(app, range30)
   await flush(60)
   check('switching range requests range=30d', app.fetchCalls.some((c) => c.url.includes('range=30d')))
   eq('30d table rows match snapshot', root.querySelectorAll('.luc-table-row').length, snaps['30d'].sessions.length)
-  eq('30d chart bars = 30 days', root.querySelectorAll('.luc-bar-col').length, 30)
+  eq('30d chart adapts to 8-hour buckets at the fallback chart width', root.querySelector('.luc-trend-card').getAttribute('data-grain'), '480')
+  eq('30d chart renders 90 eight-hour bars', root.querySelectorAll('.luc-trend-card .luc-bar-col').length, 90)
+  check('30d chart subtitle names the 8-hour grain', textOf(root.querySelector('.luc-trend-card .luc-card-sub')).includes('每 8 小时汇总'))
   const rangeAll = btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', '全部')
   await click(app, rangeAll)
   await flush(60)
@@ -625,7 +657,7 @@ const all = snaps.all
   check('restored dashboard loads saved range data', app2.fetchCalls.some((call) => call.url.endsWith('range=today')))
   if (snaps.today.stats.requests > 0) {
     eq('restored Today shows today cost', view2.container.querySelector('.luc-hero-value').textContent, yuan(snaps.today.stats.costNano))
-    eq('restored Today renders hourly chart', view2.container.querySelectorAll('.luc-trend-card .luc-bar-col').length, 24)
+  eq('restored Today renders adaptive half-hour chart', view2.container.querySelectorAll('.luc-trend-card .luc-bar-col').length, 48)
   } else {
     check('restored empty Today renders its empty state', textOf(view2.container.querySelector('.luc-empty-card')).includes('这段时间还没有用量记录'))
   }
@@ -639,7 +671,7 @@ const all = snaps.all
   await flush(60)
   eq('latest remembered range wins on re-entry', btnText(view3.container.querySelector('.luc-toolbar'), '.luc-seg-btn', '近 7 天').getAttribute('aria-pressed'), 'true')
   eq('restored 7d shows 7d cost', view3.container.querySelector('.luc-hero-value').textContent, yuan(snaps['7d'].stats.costNano))
-  eq('restored 7d uses daily bars', view3.container.querySelectorAll('.luc-trend-card .luc-bar-col').length, 7)
+  eq('restored 7d uses adaptive two-hour bars', view3.container.querySelectorAll('.luc-trend-card .luc-bar-col').length, 84)
   await cleanupApp(app3)
 
   dom.window.localStorage.setItem(rangeKey, 'not-a-range')
@@ -1132,8 +1164,9 @@ const all = snaps.all
   await flush(60)
   if (snaps.today.stats.requests > 0) {
     const englishHourlyFooter = textOf(view.container.querySelector('.luc-chart-footer'))
-    check('English hourly trend copy', englishHourlyFooter.includes('Hourly average') && englishHourlyFooter.includes('Peak hour') && view.container.querySelector('.luc-chart-plot').getAttribute('aria-label').includes('Today Cost hourly bar chart'), englishHourlyFooter + ' || ' + view.container.querySelector('.luc-chart-plot').getAttribute('aria-label'))
-    eq('English Today chart renders hourly bars', view.container.querySelectorAll('.luc-trend-card .luc-bar-col').length, 24)
+    check('English adaptive grain trend copy', englishHourlyFooter.includes('Bucket average') && englishHourlyFooter.includes('Peak bucket') && view.container.querySelector('.luc-chart-plot').getAttribute('aria-label').includes('Cost bar chart in Beijing time, 30 min buckets'), englishHourlyFooter + ' || ' + view.container.querySelector('.luc-chart-plot').getAttribute('aria-label'))
+    eq('English Today chart renders adaptive half-hour bars', view.container.querySelectorAll('.luc-trend-card .luc-bar-col').length, 48)
+    check('English chart type options available', Boolean(btnText(view.container.querySelector('.luc-trend-card'), '.luc-seg-btn', 'Bars')) && Boolean(btnText(view.container.querySelector('.luc-trend-card'), '.luc-seg-btn', 'Line')))
   }
   check('English remembered range button is selected', btnText(view.container.querySelector('.luc-toolbar'), '.luc-seg-btn', 'Today').getAttribute('aria-pressed') === 'true')
   await click(app, btnText(view.container.querySelector('.luc-display-popover'), '.luc-seg-btn', 'Tokens'))
@@ -1144,6 +1177,105 @@ const all = snaps.all
   eq('no missing English keys', app.missing.size, 0)
   eq('no errors in English render', consoleErrors.length, 0)
   await cleanupApp(app)
+}
+
+// 8. adaptive trend granularity and line-chart toggle
+{
+  installResizeObserver()
+  const app = await makeApp()
+  const view = await renderSlot(app, 'main')
+  const root = view.container
+  await flush(60)
+  const trend = () => root.querySelector('.luc-trend-card')
+  const barCols = () => Array.from(root.querySelectorAll('.luc-trend-card .luc-bar-col'))
+  const grain = () => trend().getAttribute('data-grain')
+  const toolbarButton = (label) => btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', label)
+
+  check('bar and line chart toggles are rendered', Boolean(btnText(trend(), '.luc-seg-btn', '柱状')) && Boolean(btnText(trend(), '.luc-seg-btn', '折线')))
+  eq('all-time range keeps daily grain at fallback width', grain(), '1440')
+  eq('all-time range renders one bar per day at fallback width', barCols().length, all.days.length)
+
+  if (snaps.today.stats.requests > 0) {
+    await click(app, toolbarButton('今天'))
+    await flush(60)
+    eq('Today starts at 30-minute grain on fallback 960 content width', grain(), '30')
+    eq('Today fallback renders 48 bars', barCols().length, 48)
+    await resizeChart(1100)
+    eq('wider chart refines Today to 15-minute grain', grain(), '15')
+    eq('Today at 1100 content width renders 96 bars', barCols().length, 96)
+    check('Today 15-minute subtitle updates', textOf(trend().querySelector('.luc-card-sub')).includes('每 15 分钟汇总'), textOf(trend().querySelector('.luc-card-sub')))
+    check('Today 15-minute footer updates to 96 buckets', textOf(trend().querySelector('.luc-chart-footer')).includes('96 个时段') && textOf(trend().querySelector('.luc-chart-footer')).includes('峰值时段'), textOf(trend().querySelector('.luc-chart-footer')))
+    check('Today 15-minute aria names grain and count', trend().querySelector('.luc-chart-plot').getAttribute('aria-label').includes('15 分钟') && trend().querySelector('.luc-chart-plot').getAttribute('aria-label').includes('96 个时段'))
+    await resizeChart(480)
+    eq('narrow chart coarsens Today to 1-hour grain', grain(), '60')
+    eq('Today at 480 content width renders 24 bars', barCols().length, 24)
+  }
+
+  await resizeChart(480)
+  await click(app, toolbarButton('近 7 天'))
+  await flush(60)
+  eq('narrow 7-day chart uses 4-hour grain', grain(), '240')
+  eq('narrow 7-day chart renders 42 bars', barCols().length, 42)
+  check('7-day narrow subtitle names 4-hour grain', textOf(trend().querySelector('.luc-card-sub')).includes('每 4 小时汇总'))
+  await resizeChart(960)
+  eq('standard-width 7-day chart refines to 2-hour grain', grain(), '120')
+  eq('standard-width 7-day chart renders 84 bars', barCols().length, 84)
+  await resizeChart(1800)
+  eq('wide 7-day chart refines to hourly grain', grain(), '60')
+  eq('wide 7-day chart renders 168 bars', barCols().length, 168)
+  const hourlyLabels = textOf(trend())
+  check('wide 7-day hourly chart labels include date + clock', /\d{2}-\d{2} \d{2}:\d{2}/.test(hourlyLabels), hourlyLabels.slice(0, 160))
+  check('wide 7-day hourly readout is a peak bucket with hour range', textOf(trend().querySelector('.luc-chart-readout')).startsWith('峰值') && /\d{2}:\d{2}–\d{2}:\d{2}/.test(textOf(trend().querySelector('.luc-chart-readout'))), textOf(trend().querySelector('.luc-chart-readout')))
+
+  // Line chart toggle on the 168-point hourly view.
+  const lineButton = btnText(trend(), '.luc-seg-btn', '折线')
+  const barButton = btnText(trend(), '.luc-seg-btn', '柱状')
+  await click(app, lineButton)
+  eq('line toggle becomes pressed', lineButton.getAttribute('aria-pressed'), 'true')
+  eq('chart type attribute switches to line', trend().getAttribute('data-chart-type'), 'line')
+  eq('line chart renders one SVG polyline over 168 hourly buckets', trend().querySelectorAll('.luc-line-svg').length, 1)
+  eq('line chart polyline has one coordinate per bucket', trend().querySelector('.luc-line-stroke').getAttribute('points').trim().split(/\s+/).length, 168)
+  eq('line chart renders one point marker per bucket', trend().querySelectorAll('.luc-line-dot').length, 168)
+  eq('line chart replaces bar rectangles', trend().querySelectorAll('.luc-bar').length, 0)
+  eq('line chart keeps bucket interaction targets', barCols().length, 168)
+  check('line chart aria names line kind and grain', trend().querySelector('.luc-chart-plot').getAttribute('aria-label').includes('费用 折线图') && trend().querySelector('.luc-chart-plot').getAttribute('aria-label').includes('1 小时') && trend().querySelector('.luc-chart-plot').getAttribute('aria-label').includes('168 个时段'), trend().querySelector('.luc-chart-plot').getAttribute('aria-label'))
+  const lineOther = barCols().find((bar) => !bar.classList.contains('luc-bar-col-active'))
+  const lineOtherRange = (lineOther.getAttribute('aria-label').match(/\d{2}:\d{2}–\d{2}:\d{2}/) || [''])[0]
+  await hover(app, lineOther)
+  check('hovering an hourly hit target updates line readout', !textOf(trend().querySelector('.luc-chart-readout')).startsWith('峰值') && textOf(trend().querySelector('.luc-chart-readout')).includes(lineOtherRange), textOf(trend().querySelector('.luc-chart-readout')))
+  eq('active line marker follows the hovered bucket', trend().querySelectorAll('.luc-line-dot-active').length, 1)
+  await hover(app, lineOther, 'mouseout')
+  await click(app, lineOther)
+  check('clicking a bucket pins it in line mode', lineOther.getAttribute('aria-pressed') === 'true' && textOf(trend().querySelector('.luc-chart-readout')).startsWith('已固定'))
+  await click(app, lineOther)
+  await click(app, btnText(trend(), '.luc-seg-btn', 'Token'))
+  eq('token line chart uses token stroke styling', trend().querySelectorAll('.luc-line-stroke.luc-line-token').length, 1)
+  eq('token line chart uses token point styling', trend().querySelectorAll('.luc-line-dot-token').length, 168)
+  check('token line chart aria names Token and line kind', trend().querySelector('.luc-chart-plot').getAttribute('aria-label').includes('Token 折线图') && trend().querySelector('.luc-chart-plot').getAttribute('aria-label').includes('168 个时段'), trend().querySelector('.luc-chart-plot').getAttribute('aria-label'))
+  await click(app, btnText(trend(), '.luc-seg-btn', '费用'))
+  await resizeChart(960)
+  eq('line chart respects reduced width and coarsens to 2-hour grain', grain(), '120')
+  eq('line chart keeps one point per bucket after resize', trend().querySelectorAll('.luc-line-dot').length, 84)
+  eq('line chart polyline count follows resized grain', trend().querySelector('.luc-line-stroke').getAttribute('points').trim().split(/\s+/).length, 84)
+  await click(app, barButton)
+  eq('switching back to bar restores bar chart', trend().getAttribute('data-chart-type'), 'bar')
+  eq('switching back removes line SVG', trend().querySelectorAll('.luc-line-svg').length, 0)
+  eq('switching back renders 84 bars', trend().querySelectorAll('.luc-bar').length, 84)
+  check('bar chart toggle is pressed again', btnText(trend(), '.luc-seg-btn', '柱状').getAttribute('aria-pressed') === 'true')
+  check('bar chart aria names bar kind again', trend().querySelector('.luc-chart-plot').getAttribute('aria-label').includes('费用 柱状图'))
+
+  await resizeChart(1800)
+  await click(app, toolbarButton('近 30 天'))
+  await flush(60)
+  eq('wide 30-day chart uses 6-hour grain', grain(), '360')
+  eq('wide 30-day chart renders 120 bars', barCols().length, 120)
+  await resizeChart(960)
+  eq('standard-width 30-day chart coarsens to 8-hour grain', grain(), '480')
+  eq('standard-width 30-day chart renders 90 bars', barCols().length, 90)
+  eq('no missing keys during adaptive chart tests', app.missing.size, 0)
+  eq('no React errors during adaptive chart tests', consoleErrors.length, 0)
+  await cleanupApp(app)
+  uninstallResizeObserver()
 }
 
 console.log(`client checks: ${checks - failures}/${checks} passed`)

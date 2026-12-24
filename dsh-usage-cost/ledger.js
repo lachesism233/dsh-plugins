@@ -21,6 +21,8 @@ const HOLIDAYS_2026 = new Set([
 
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000
 const DAY_MS = 24 * 60 * 60 * 1000
+const HOUR_MS = 60 * 60 * 1000
+const MINUTE_MS = 60 * 1000
 const MAX_DATE_MS = 8.64e15 - BEIJING_OFFSET_MS
 
 /** Real Date instants only; untimed usage is skipped rather than forced onto a day. */
@@ -407,6 +409,29 @@ function copyCounter(counter) {
   }
 }
 
+function accumulateTimeBucket(map, time, sample) {
+  let bucket = map.get(time)
+  if (!bucket) {
+    bucket = {
+      time, costNano: 0, tokens: 0, requests: 0, savedNano: 0,
+      unpricedRequests: 0, unpricedTokens: 0,
+    }
+    map.set(time, bucket)
+  }
+  bucket.costNano += sample.costNano
+  bucket.tokens += sample.tokens.totalTokens
+  bucket.requests += 1
+  bucket.savedNano += sample.savedNano
+  if (!sample.priced) {
+    bucket.unpricedRequests += 1
+    bucket.unpricedTokens += sample.tokens.totalTokens
+  }
+}
+
+function sortedTimeBuckets(map) {
+  return [...map.values()].sort((a, b) => a.time - b.time)
+}
+
 function modelKeyOf(provider, model) {
   return `${provider || ''}::${model || ''}`
 }
@@ -434,13 +459,8 @@ export function buildSnapshot(ledgers, options = {}) {
   const heatCostNano = new Array(168).fill(0)
   const heatTokens = new Array(168).fill(0)
   const heatRequests = new Array(168).fill(0)
-  const hourCostNano = new Array(24).fill(0)
-  const hourTokens = new Array(24).fill(0)
-  const hourRequests = new Array(24).fill(0)
-  const hourSavedNano = new Array(24).fill(0)
-  const hourUnpricedRequests = new Array(24).fill(0)
-  const hourUnpricedTokens = new Array(24).fill(0)
-  const hourSessions = Array.from({ length: 24 }, () => new Set())
+  const hourMap = new Map()
+  const minuteMap = new Map()
   const sessions = []
 
   for (const [id, ledger] of ledgers) {
@@ -541,15 +561,8 @@ export function buildSnapshot(ledgers, options = {}) {
         heatCostNano[cell] += sample.costNano
         heatTokens[cell] += sample.tokens.totalTokens
         heatRequests[cell] += 1
-        hourCostNano[hour] += sample.costNano
-        hourTokens[hour] += sample.tokens.totalTokens
-        hourRequests[hour] += 1
-        hourSavedNano[hour] += sample.savedNano
-        if (!sample.priced) {
-          hourUnpricedRequests[hour] += 1
-          hourUnpricedTokens[hour] += sample.tokens.totalTokens
-        }
-        hourSessions[hour].add(id)
+        accumulateTimeBucket(hourMap, Math.floor(sample.time / HOUR_MS) * HOUR_MS, sample)
+        if (range === 'today') accumulateTimeBucket(minuteMap, Math.floor(sample.time / MINUTE_MS) * MINUTE_MS, sample)
       }
     }
 
@@ -640,21 +653,12 @@ export function buildSnapshot(ledgers, options = {}) {
       })
     }
   }
-  const hourly = Array.from({ length: 24 }, (_, hour) => ({
-    hour,
-    date: range === 'today' ? endDate : null,
-    costNano: hourCostNano[hour],
-    tokens: hourTokens[hour],
-    requests: hourRequests[hour],
-    savedNano: hourSavedNano[hour],
-    unpricedRequests: hourUnpricedRequests[hour],
-    unpricedTokens: hourUnpricedTokens[hour],
-    sessions: hourSessions[hour].size,
-  }))
+  const hours = sortedTimeBuckets(hourMap)
+  const minutes = range === 'today' ? sortedTimeBuckets(minuteMap) : []
 
   return {
     ok: true,
-    snapshotVersion: 4,
+    snapshotVersion: 5,
     generatedAt: now,
     range: {
       id: range,
@@ -680,7 +684,8 @@ export function buildSnapshot(ledgers, options = {}) {
     workspaces,
     origins,
     days,
-    hourly,
+    hours,
+    minutes,
     heatmap: {
       // Monday-first weekday × Beijing hour.
       costNano: heatCostNano,

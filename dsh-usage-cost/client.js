@@ -61,7 +61,10 @@ window.__ModuleLoader__.load({
       'insight.peakSlotSub': '按北京时间归桶',
       'chart.title': '花费趋势',
       'chart.sub': '按北京时间自然日汇总；悬停查看单日明细',
-      'chart.subHour': '今日按北京时间逐小时汇总；悬停查看该小时明细',
+      'chart.subGrain': '按北京时间每 {grain}汇总；悬停查看该时段明细',
+      'chart.bars': '柱状',
+      'chart.line': '折线',
+      'chart.typeAria': '图表类型',
       'chart.metricAria': '趋势指标',
       'chart.cost': '费用',
       'chart.tokens': 'Token',
@@ -69,12 +72,20 @@ window.__ModuleLoader__.load({
       'chart.pinned': '已固定',
       'chart.readout': '{date} {weekday} · 费用 {cost} · {tokens} tok · {requests} 次调用 · {sessions} 个会话',
       'chart.aria': '每日{metric}柱状图，共 {n} 天',
+      'chart.ariaDay': '{metric}{kind}，按北京时间自然日汇总，共 {n} 天',
+      'chart.ariaGrain': '{metric} {kind}，按北京时间每 {grain} 汇总，共 {n} 个时段',
+      'chart.kindBar': '柱状图',
+      'chart.kindLine': '折线图',
       'chart.barAria': '{date}：费用 {cost}，{tokens} tokens，{requests} 次调用',
       'chart.avgDay': '自然日日均 {value} · {days} 天（含无用量日）',
       'chart.peakDay': '单日最高 {date} · {value}',
-      'chart.ariaHour': '今日{metric}小时柱状图，共 24 小时',
-      'chart.avgHour': '小时均 {value} · 24 小时（含无用量时段）',
-      'chart.peakHour': '峰值时段 {hour} · {value}',
+      'chart.avgBucket': '时段均 {value} · {n} 个时段（含无用量时段）',
+      'chart.peakBucket': '峰值时段 {label} · {value}',
+      'grain.minutes': '{n} 分钟',
+      'grain.hours': '{n} 小时',
+      'grain.days': '{n} 天',
+      'grain.day': '自然日',
+      'grain.week': '周',
       'chart.empty': '当前范围没有可绘制的数据',
       'mix.title': '构成拆解',
       'mix.sub': '钱花在哪儿，token 又花在哪儿',
@@ -281,7 +292,10 @@ window.__ModuleLoader__.load({
       'insight.peakSlotSub': 'Beijing-time buckets',
       'chart.title': 'Spend trend',
       'chart.sub': 'Daily totals in Beijing time; hover for a day’s details',
-      'chart.subHour': 'Today in Beijing hours; hover for an hour’s details',
+      'chart.subGrain': 'Buckets of {grain} in Beijing time; hover for details',
+      'chart.bars': 'Bars',
+      'chart.line': 'Line',
+      'chart.typeAria': 'Chart type',
       'chart.metricAria': 'Trend metric',
       'chart.cost': 'Cost',
       'chart.tokens': 'Tokens',
@@ -289,12 +303,20 @@ window.__ModuleLoader__.load({
       'chart.pinned': 'Pinned',
       'chart.readout': '{date} {weekday} · cost {cost} · {tokens} tok · {requests} calls · {sessions} sessions',
       'chart.aria': 'Daily {metric} bar chart, {n} days',
+      'chart.ariaDay': '{metric} {kind}, daily Beijing time, {n} days',
       'chart.barAria': '{date}: cost {cost}, {tokens} tokens, {requests} calls',
       'chart.avgDay': 'Calendar-day average {value} · {days} days (incl. zero days)',
       'chart.peakDay': 'Best day {date} · {value}',
-      'chart.ariaHour': 'Today {metric} hourly bar chart, 24 hours',
-      'chart.avgHour': 'Hourly average {value} · 24 hours (incl. zero hours)',
-      'chart.peakHour': 'Peak hour {hour} · {value}',
+      'chart.ariaGrain': '{metric} {kind} in Beijing time, {grain} buckets, {n} buckets total',
+      'chart.kindBar': 'bar chart',
+      'chart.kindLine': 'line chart',
+      'chart.avgBucket': 'Bucket average {value} · {n} buckets (incl. zero buckets)',
+      'chart.peakBucket': 'Peak bucket {label} · {value}',
+      'grain.minutes': '{n} min',
+      'grain.hours': '{n}h',
+      'grain.days': '{n} days',
+      'grain.day': 'day',
+      'grain.week': '1 week',
       'chart.empty': 'Nothing to plot in this range',
       'mix.title': 'Where it goes',
       'mix.sub': 'Where the money went, and where the tokens went',
@@ -578,11 +600,6 @@ window.__ModuleLoader__.load({
       return typeof date === 'string' ? date.slice(5) : '—'
     }
 
-    function hourRangeLabel(hour) {
-      const start = Number(hour) || 0
-      return pad2(start) + ':00–' + (start === 23 ? '24:00' : pad2(start + 1) + ':00')
-    }
-
     function weekdayOfDate(date) {
       if (typeof date !== 'string') return 0
       return (new Date(date + 'T00:00:00Z').getUTCDay() + 6) % 7
@@ -591,6 +608,132 @@ window.__ModuleLoader__.load({
     function weekdayOfMs(ms) {
       if (!Number.isFinite(Number(ms))) return 0
       return (plus8(ms).getUTCDay() + 6) % 7
+    }
+
+    const TREND_GRAINS = [5, 10, 15, 30, 60, 120, 180, 240, 360, 480, 720, 1440, 2880, 4320, 10080]
+    const TREND_MIN_SLOT_PX = 10
+    const TREND_Y_AXIS_PX = 54
+    const TREND_FALLBACK_WIDTH = 960
+    const MINUTE_MS = 60 * 1000
+    const DAY_MS = 24 * 60 * 60 * 1000
+
+    function beijingDayStartMs(date) {
+      const [year, month, day] = String(date || '').split('-').map(Number)
+      return Date.UTC(year, month - 1, day) - 8 * 60 * 60 * 1000
+    }
+
+    function beijingDateOfMs(ms) {
+      return plus8(ms).toISOString().slice(0, 10)
+    }
+
+    function beijingClockOfMs(ms) {
+      const d = plus8(ms)
+      return pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes())
+    }
+
+    function trendRangeBounds(snap) {
+      const startMs = beijingDayStartMs(snap && snap.range ? snap.range.startDate : '')
+      const endMs = beijingDayStartMs(snap && snap.range ? snap.range.endDate : '') + DAY_MS
+      return { startMs, endMs, spanMinutes: Math.max(1, Math.round((endMs - startMs) / MINUTE_MS)) }
+    }
+
+    function chooseTrendGrain(snap, contentWidth) {
+      const { spanMinutes } = trendRangeBounds(snap)
+      const width = Number.isFinite(Number(contentWidth)) && Number(contentWidth) > 0
+        ? Number(contentWidth)
+        : TREND_FALLBACK_WIDTH
+      const plotWidth = Math.max(120, width - TREND_Y_AXIS_PX)
+      const maxBuckets = Math.max(1, Math.floor(plotWidth / TREND_MIN_SLOT_PX))
+      const hasMinutes = Boolean(snap && snap.range && snap.range.id === 'today' && Array.isArray(snap.minutes))
+      const candidates = TREND_GRAINS.filter((grain) => grain >= 60 || hasMinutes)
+      for (const grain of candidates) {
+        if (Math.ceil(spanMinutes / grain) <= maxBuckets) return grain
+      }
+      return candidates[candidates.length - 1]
+    }
+
+    function trendGrainLabel(t, minutes) {
+      if (minutes === 1440) return t('grain.day')
+      if (minutes === 10080) return t('grain.week')
+      if (minutes < 60) return t('grain.minutes', { n: String(minutes) })
+      if (minutes < 1440) return t('grain.hours', { n: String(minutes / 60) })
+      return t('grain.days', { n: String(minutes / 1440) })
+    }
+
+    function buildTrendPoints(snap, grainMinutes) {
+      const { startMs, endMs } = trendRangeBounds(snap)
+      const grainMs = grainMinutes * MINUTE_MS
+      const count = Math.max(1, Math.ceil((endMs - startMs) / grainMs))
+      const points = []
+      for (let index = 0; index < count; index++) {
+        const start = startMs + index * grainMs
+        const end = Math.min(start + grainMs, endMs)
+        const date = beijingDateOfMs(start)
+        const endDate = beijingDateOfMs(end - 1)
+        const multiDay = grainMinutes > 1440
+        let xLabel
+        let displayLabel
+        if (grainMinutes === 1440) {
+          xLabel = shortDay(date)
+          displayLabel = shortDay(date)
+        } else if (multiDay) {
+          xLabel = shortDay(date)
+          displayLabel = date === endDate ? shortDay(date) : shortDay(date) + '–' + shortDay(endDate)
+        } else {
+          const endClock = beijingDateOfMs(end) === date ? beijingClockOfMs(end) : '24:00'
+          displayLabel = beijingClockOfMs(start) + '–' + endClock
+          xLabel = snap.range.id === 'today' ? beijingClockOfMs(start) : shortDay(date) + ' ' + beijingClockOfMs(start)
+        }
+        points.push({
+          index,
+          key: 't' + start,
+          startMs: start,
+          endMs: end,
+          date,
+          endDate,
+          xLabel,
+          displayLabel,
+          ariaDate: grainMinutes === 1440
+            ? date
+            : multiDay
+              ? (date === endDate ? date : date + '–' + endDate)
+              : date + ' ' + displayLabel,
+          costNano: 0,
+          tokens: 0,
+          requests: 0,
+          savedNano: 0,
+          unpricedRequests: 0,
+          unpricedTokens: 0,
+          sessions: grainMinutes === 1440 ? 0 : null,
+        })
+      }
+
+      const add = (point, entry) => {
+        point.costNano += entry.costNano || 0
+        point.tokens += entry.tokens || 0
+        point.requests += entry.requests || 0
+        point.savedNano += entry.savedNano || 0
+        point.unpricedRequests += entry.unpricedRequests || 0
+        point.unpricedTokens += entry.unpricedTokens || 0
+      }
+
+      if (grainMinutes >= 1440) {
+        for (const day of snap.days || []) {
+          const index = Math.floor((beijingDayStartMs(day.date) - startMs) / grainMs)
+          if (index < 0 || index >= count) continue
+          add(points[index], day)
+          if (grainMinutes === 1440) points[index].sessions += day.sessions || 0
+        }
+      } else {
+        const source = grainMinutes < 60 ? (snap.minutes || []) : (snap.hours || [])
+        for (const entry of source) {
+          if (!entry || !Number.isFinite(entry.time)) continue
+          const index = Math.floor((entry.time - startMs) / grainMs)
+          if (index < 0 || index >= count) continue
+          add(points[index], entry)
+        }
+      }
+      return points
     }
 
     function originLabel(t, origin) {
@@ -1532,24 +1675,56 @@ window.__ModuleLoader__.load({
 
     function TrendCard(props) {
       const { snap, t } = props
+      const chartRef = useRef(null)
+      const [chartWidth, setChartWidth] = useState(TREND_FALLBACK_WIDTH)
       const [metric, setMetric] = useState('cost')
+      const [chartType, setChartType] = useState('bar')
       const [hoverKey, setHoverKey] = useState(null)
       const [pinnedKey, setPinnedKey] = useState(null)
-      const isHourly = Boolean(snap.range && snap.range.id === 'today' && Array.isArray(snap.hourly) && snap.hourly.length > 0)
-      const points = isHourly
-        ? snap.hourly.map((entry) => ({
-          ...entry,
-          key: 'hour:' + entry.hour,
-          date: snap.range.endDate,
-          label: hourRangeLabel(entry.hour),
-          xLabel: pad2(entry.hour) + ':00',
-        }))
-        : (snap.days || []).map((entry) => ({
-          ...entry,
-          key: 'day:' + entry.date,
-          label: shortDay(entry.date),
-          xLabel: shortDay(entry.date),
-        }))
+
+      useEffect(() => {
+        const el = chartRef.current
+        if (!el) return undefined
+        const update = (value) => {
+          const width = Number(value)
+          if (Number.isFinite(width) && width > 0) setChartWidth(width)
+        }
+        const RO = typeof window !== 'undefined' && typeof window.ResizeObserver === 'function'
+          ? window.ResizeObserver
+          : (typeof ResizeObserver === 'function' ? ResizeObserver : null)
+        let observer = null
+        let onResize = null
+        if (RO) {
+          observer = new RO((entries) => {
+            for (const entry of entries) {
+              if (entry && entry.contentRect && Number.isFinite(entry.contentRect.width)) update(entry.contentRect.width)
+            }
+          })
+          observer.observe(el)
+        } else if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          onResize = () => {
+            const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null
+            if (rect && rect.width > 0) update(rect.width)
+          }
+          window.addEventListener('resize', onResize)
+          onResize()
+        }
+        return () => {
+          if (observer) observer.disconnect()
+          if (onResize) window.removeEventListener('resize', onResize)
+        }
+      }, [])
+
+      const grainMinutes = chooseTrendGrain(snap, chartWidth)
+      const grainLabel = trendGrainLabel(t, grainMinutes)
+      const points = useMemo(() => buildTrendPoints(snap, grainMinutes), [snap, grainMinutes])
+      const rangeId = snap.range ? snap.range.id : ''
+      useEffect(() => {
+        setHoverKey(null)
+        setPinnedKey(null)
+      }, [grainMinutes, rangeId])
+
+      const isDayGrain = grainMinutes === 1440
       const valueOf = (point) => metric === 'cost' ? point.costNano : point.tokens
       const values = points.map(valueOf)
       const max = Math.max(1, ...values)
@@ -1563,8 +1738,9 @@ window.__ModuleLoader__.load({
       const pinned = pinnedKey === null ? null : points.find((point) => point.key === pinnedKey) || null
       const readoutPoint = hovered || pinned || peak || (points.length > 0 ? points[points.length - 1] : null)
       const ticks = [1, 0.75, 0.5, 0.25, 0]
-      const step = isHourly ? 3 : Math.max(1, Math.ceil(points.length / 8))
+      const step = Math.max(1, Math.ceil(points.length / 8))
       const metricLabel = metric === 'cost' ? t('chart.cost') : t('chart.tokens')
+      const kindLabel = chartType === 'line' ? t('chart.kindLine') : t('chart.kindBar')
       const formatTick = (ratio) => {
         const raw = max * ratio
         if (metric === 'cost') {
@@ -1580,17 +1756,26 @@ window.__ModuleLoader__.load({
       const metricText = (value) => metric === 'cost' ? formatCost(value) : formatCompactTokens(value) + ' tok'
 
       const head = h(CardHead, {
-        id: 'luc-trend-title', title: t('chart.title'), sub: isHourly ? t('chart.subHour') : t('chart.sub'),
-        side: h(Segmented, {
-          small: true, ariaLabel: t('chart.metricAria'), value: metric, onChange: setMetric,
-          options: [{ id: 'cost', label: t('chart.cost') }, { id: 'tokens', label: t('chart.tokens') }],
-        }),
+        id: 'luc-trend-title', title: t('chart.title'),
+        sub: isDayGrain ? t('chart.sub') : t('chart.subGrain', { grain: grainLabel }),
+        side: h('div', { className: 'luc-trend-controls' },
+          h(Segmented, {
+            small: true, ariaLabel: t('chart.metricAria'), value: metric, onChange: setMetric,
+            options: [{ id: 'cost', label: t('chart.cost') }, { id: 'tokens', label: t('chart.tokens') }],
+          }),
+          h(Segmented, {
+            small: true, ariaLabel: t('chart.typeAria'), value: chartType, onChange: setChartType,
+            options: [{ id: 'bar', label: t('chart.bars') }, { id: 'line', label: t('chart.line') }],
+          })),
       })
+      const sectionProps = {
+        className: 'luc-card luc-trend-card', ref: chartRef,
+        'data-grain': String(grainMinutes), 'data-chart-type': chartType,
+        'aria-labelledby': 'luc-trend-title',
+      }
 
       if (!points.length || peak === null || peakAmount <= 0) {
-        return h('section', { className: 'luc-card luc-trend-card', 'aria-labelledby': 'luc-trend-title' },
-          head,
-          h(EmptyBlock, { title: t('chart.empty') }))
+        return h('section', sectionProps, head, h(EmptyBlock, { title: t('chart.empty') }))
       }
 
       let readoutPrefix = ''
@@ -1598,18 +1783,20 @@ window.__ModuleLoader__.load({
         if (pinned) readoutPrefix = t('chart.pinned') + ' · '
         else if (peak && readoutPoint && readoutPoint.key === peak.key) readoutPrefix = t('chart.peak') + ' · '
       }
+      const readoutDate = isDayGrain
+        ? readoutPoint.date + ' ' + t(WEEKDAY_KEYS[weekdayOfDate(readoutPoint.date)])
+        : readoutPoint.date + ' ' + t(WEEKDAY_KEYS[weekdayOfDate(readoutPoint.date)]) + ' · ' + readoutPoint.displayLabel
 
       const readout = readoutPoint
         ? h('div', { className: 'luc-readout-main' },
-          h('span', { className: 'luc-readout-date' },
-            readoutPrefix,
-            readoutPoint.date, ' ', t(WEEKDAY_KEYS[weekdayOfDate(readoutPoint.date)]),
-            isHourly ? ' · ' + readoutPoint.label : ''),
+          h('span', { className: 'luc-readout-date' }, readoutPrefix, readoutDate),
           h('span', { className: 'luc-readout-items' },
             h('span', { className: 'luc-readout-item' }, h('strong', null, entryCostText(readoutPoint)), ' ', t('chart.cost')),
             h('span', { className: 'luc-readout-item' }, h('strong', null, formatCompactTokens(readoutPoint.tokens)), ' tok'),
             h('span', { className: 'luc-readout-item' }, h('strong', null, formatExact(readoutPoint.requests)), ' ', t('unit.calls')),
-            h('span', { className: 'luc-readout-item' }, h('strong', null, formatExact(readoutPoint.sessions)), ' ', t('unit.sessions'))))
+            typeof readoutPoint.sessions === 'number'
+              ? h('span', { className: 'luc-readout-item' }, h('strong', null, formatExact(readoutPoint.sessions)), ' ', t('unit.sessions'))
+              : null))
         : null
 
       const yAxis = h('div', { className: 'luc-chart-yaxis', 'aria-hidden': true },
@@ -1622,24 +1809,48 @@ window.__ModuleLoader__.load({
           key: ratio, className: 'luc-gridline', style: { bottom: (ratio * 100) + '%' },
         })))
 
+      const ratios = points.map((point) => Math.max(0, Math.min(1, valueOf(point) / max)))
+      let lineLayer = null
+      if (chartType === 'line') {
+        const coords = points.map((point, index) => {
+          const x = ((index + 0.5) / points.length) * 1000
+          const y = 100 - ratios[index] * 100
+          return { point, x, y, ratio: ratios[index] }
+        })
+        const linePoints = coords.map((coord) => coord.x.toFixed(2) + ',' + coord.y.toFixed(2)).join(' ')
+        const areaPoints = coords[0].x.toFixed(2) + ',100 ' + linePoints + ' ' + coords[coords.length - 1].x.toFixed(2) + ',100'
+        lineLayer = h('div', { className: 'luc-line-layer', 'aria-hidden': true },
+          h('svg', { className: 'luc-line-svg', viewBox: '0 0 1000 100', preserveAspectRatio: 'none', focusable: 'false' },
+            h('polygon', { className: cx('luc-line-area', metric === 'tokens' && 'luc-line-area-token'), points: areaPoints }),
+            h('polyline', {
+              className: cx('luc-line-stroke', metric === 'tokens' && 'luc-line-token'),
+              points: linePoints, vectorEffect: 'non-scaling-stroke',
+            })),
+          h('div', { className: 'luc-line-dots' }, coords.map((coord) => h('span', {
+            key: coord.point.key,
+            className: cx('luc-line-dot', metric === 'tokens' && 'luc-line-dot-token',
+              readoutPoint && coord.point.key === readoutPoint.key && 'luc-line-dot-active'),
+            style: { left: ((coord.point.index + 0.5) / points.length * 100) + '%', bottom: (coord.ratio * 100) + '%' },
+          }))))
+      }
+
       const bars = points.map((point, index) => {
         const value = valueOf(point)
-        const pct = max > 0 ? Math.max(0, value / max * 100) : 0
+        const pct = ratios[index] * 100
         const highlighted = readoutPoint && point.key === readoutPoint.key
         const isPinned = pinned !== null && pinned.key === point.key
         const aria = t('chart.barAria', {
-          date: isHourly ? point.date + ' ' + point.label : point.date,
-          cost: entryCostText(point),
+          date: point.ariaDate, cost: entryCostText(point),
           tokens: formatExact(point.tokens), requests: String(point.requests),
         })
         const togglePin = () => {
           setPinnedKey((previous) => previous === point.key ? null : point.key)
         }
-        const barData = { 'data-date': isHourly ? undefined : point.date, 'data-hour': isHourly ? String(point.hour) : undefined }
         const showLabel = index === 0 || index === points.length - 1 || (index % step === 0 && points.length - 1 - index >= step)
         return h('div', {
           key: point.key,
-          ...barData,
+          'data-start': String(point.startMs),
+          'data-date': grainMinutes >= 1440 ? point.date : undefined,
           className: cx('luc-bar-col', highlighted && 'luc-bar-col-active'),
           role: 'button',
           tabIndex: 0,
@@ -1658,12 +1869,14 @@ window.__ModuleLoader__.load({
             }
           },
         },
-        h('div', { className: 'luc-bar-track' },
-          h('div', {
-            className: cx('luc-bar', metric === 'tokens' && 'luc-bar-token', pct === 0 && 'luc-bar-zero'),
-            style: { height: pct + '%' },
-            'aria-hidden': true,
-          })),
+        chartType === 'bar'
+          ? h('div', { className: 'luc-bar-track' },
+            h('div', {
+              className: cx('luc-bar', metric === 'tokens' && 'luc-bar-token', pct === 0 && 'luc-bar-zero'),
+              style: { height: pct + '%' },
+              'aria-hidden': true,
+            }))
+          : null,
         showLabel
           ? h('span', {
             className: cx('luc-bar-label', index === 0 && 'luc-bar-label-first', index === points.length - 1 && 'luc-bar-label-last'),
@@ -1671,38 +1884,42 @@ window.__ModuleLoader__.load({
           : null)
       })
 
+      const ariaLabel = isDayGrain
+        ? t('chart.ariaDay', { metric: metricLabel, kind: kindLabel, n: String(points.length) })
+        : t('chart.ariaGrain', { metric: metricLabel, kind: kindLabel, grain: grainLabel, n: String(points.length) })
       const plot = h('div', {
-        className: 'luc-chart-plot', role: 'group',
-        'aria-label': isHourly
-          ? t('chart.ariaHour', { metric: metricLabel })
-          : t('chart.aria', { metric: metricLabel, n: String(points.length) }),
+        className: 'luc-chart-plot', role: 'group', 'aria-label': ariaLabel,
       },
       yAxis,
       h('div', { className: 'luc-chart-area' },
         gridlines,
+        lineLayer,
         h('div', {
-          className: 'luc-bars',
+          className: cx('luc-bars', chartType === 'line' && 'luc-bars-line'),
           style: { gridTemplateColumns: 'repeat(' + points.length + ', minmax(0, 1fr))' },
         }, bars)))
 
+      const plotWidth = Math.max(120, chartWidth - TREND_Y_AXIS_PX)
+      const overflows = points.length * TREND_MIN_SLOT_PX > plotWidth + 0.5
+      const innerStyle = overflows ? { minWidth: (TREND_Y_AXIS_PX + points.length * TREND_MIN_SLOT_PX) + 'px' } : undefined
       const scroller = h('div', { className: 'luc-chart-scroller' },
-        h('div', { className: 'luc-chart-inner', style: { minWidth: Math.max(480, points.length * 8) + 'px' } }, plot))
+        h('div', { className: 'luc-chart-inner', style: innerStyle }, plot))
 
       const avgText = metric === 'cost'
         ? costText(avg, snap.stats.requests, snap.stats.unpricedRequests)
         : metricText(avg)
       const peakText = metric === 'cost' ? entryCostText(peak) : metricText(peakAmount)
-      const footer = isHourly
+      const footer = isDayGrain
         ? h('div', { className: 'luc-chart-footer' },
-          h('span', null, t('chart.avgHour', { value: avgText })),
-          h('span', { className: 'luc-chart-footer-sep', 'aria-hidden': true }),
-          h('span', null, t('chart.peakHour', { hour: peak.label, value: peakText })))
-        : h('div', { className: 'luc-chart-footer' },
           h('span', null, t('chart.avgDay', { value: avgText, days: String(points.length) })),
           h('span', { className: 'luc-chart-footer-sep', 'aria-hidden': true }),
           h('span', null, t('chart.peakDay', { date: peak.date, value: peakText })))
+        : h('div', { className: 'luc-chart-footer' },
+          h('span', null, t('chart.avgBucket', { value: avgText, n: String(points.length) })),
+          h('span', { className: 'luc-chart-footer-sep', 'aria-hidden': true }),
+          h('span', null, t('chart.peakBucket', { label: peak.displayLabel, value: peakText })))
 
-      return h('section', { className: 'luc-card luc-trend-card', 'aria-labelledby': 'luc-trend-title' },
+      return h('section', sectionProps,
         head,
         h('div', { className: 'luc-chart-readout' }, readout),
         scroller,
@@ -2520,6 +2737,19 @@ html[data-platform='darwin'] .luc-header { padding-top: calc(28px + var(--dsh-fr
 .luc-bar-token { background: linear-gradient(to top, color-mix(in srgb, var(--dsw-alias-state-success-primary) 66%, var(--dsw-alias-bg-layer-1)), var(--dsw-alias-state-success-primary)); }
 .luc-bar-col:hover .luc-bar, .luc-bar-col-active .luc-bar { opacity: 1; filter: saturate(1.08); }
 .luc-bar-zero { height: 0 !important; }
+.luc-trend-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.luc-trend-card .luc-card-head { flex-wrap: wrap; }
+.luc-line-layer { position: absolute; inset: 0; z-index: 0; pointer-events: none; }
+.luc-line-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.luc-line-stroke { fill: none; stroke: var(--dsw-alias-brand-primary); stroke-width: 2px; stroke-linejoin: round; stroke-linecap: round; }
+.luc-line-token { stroke: var(--dsw-alias-state-success-primary); }
+.luc-line-area { fill: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent); }
+.luc-line-area-token { fill: color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent); }
+.luc-line-dots { position: absolute; inset: 0; z-index: 1; }
+.luc-line-dot { position: absolute; width: 4px; height: 4px; border-radius: 50%; background: var(--dsw-alias-brand-primary); opacity: .55; transform: translate(-50%, 50%); box-shadow: 0 0 0 1px var(--dsw-alias-bg-layer-1); }
+.luc-line-dot-token { background: var(--dsw-alias-state-success-primary); }
+.luc-line-dot-active { width: 7px; height: 7px; opacity: 1; }
+.luc-bars-line { z-index: 2; }
 .luc-bar-label { position: absolute; top: calc(100% + 6px); left: 50%; transform: translateX(-50%); color: var(--luc-text-tertiary); font-size: 10px; line-height: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; pointer-events: none; }
 .luc-bar-label-first { left: 0; transform: none; }
 .luc-bar-label-last { left: auto; right: 0; transform: none; }
