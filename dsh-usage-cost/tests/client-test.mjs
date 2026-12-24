@@ -685,6 +685,62 @@ const all = snaps.all
   await cleanupApp(app4)
 }
 
+// 2c. the dashboard remembers trend metric, chart type, and composition metric
+{
+  const trendKey = 'dsh.localUsageCost.dashboardTrendMetric.v1'
+  const chartKey = 'dsh.localUsageCost.dashboardChartType.v1'
+  const compositionKey = 'dsh.localUsageCost.dashboardCompositionMetric.v1'
+  const app1 = await makeApp()
+  const view1 = await renderSlot(app1, 'main')
+  await flush(60)
+  const root1 = view1.container
+  eq('default trend metric is cost', btnText(root1.querySelector('.luc-trend-card'), '.luc-seg-btn', '费用').getAttribute('aria-pressed'), 'true')
+  eq('default chart type is bars', root1.querySelector('.luc-trend-card').getAttribute('data-chart-type'), 'bar')
+  eq('default composition metric is cost', btnText(root1.querySelector('.luc-mix-card'), '.luc-seg-btn', '费用构成').getAttribute('aria-pressed'), 'true')
+  await click(app1, btnText(root1.querySelector('.luc-trend-card'), '.luc-seg-btn', 'Token'))
+  await click(app1, btnText(root1.querySelector('.luc-trend-card'), '.luc-seg-btn', '折线'))
+  await click(app1, btnText(root1.querySelector('.luc-mix-card'), '.luc-seg-btn', 'Token 构成'))
+  await flush(60)
+  eq('trend metric selection is persisted', dom.window.localStorage.getItem(trendKey), 'tokens')
+  eq('chart type selection is persisted', dom.window.localStorage.getItem(chartKey), 'line')
+  eq('composition metric selection is persisted', dom.window.localStorage.getItem(compositionKey), 'tokens')
+  eq('selected chart type is line before leaving', root1.querySelector('.luc-trend-card').getAttribute('data-chart-type'), 'line')
+  await cleanupApp(app1)
+
+  const app2 = await makeApp({ keepStorage: true })
+  const view2 = await renderSlot(app2, 'main')
+  await flush(60)
+  const root2 = view2.container
+  eq('re-entering restores trend Token selection', btnText(root2.querySelector('.luc-trend-card'), '.luc-seg-btn', 'Token').getAttribute('aria-pressed'), 'true')
+  eq('re-entering restores line chart type', root2.querySelector('.luc-trend-card').getAttribute('data-chart-type'), 'line')
+  eq('re-entering renders restored line chart', root2.querySelectorAll('.luc-trend-card .luc-line-svg').length, 1)
+  eq('re-entering restores token line styling', root2.querySelectorAll('.luc-trend-card .luc-line-token').length, 1)
+  eq('re-entering restores composition Token selection', btnText(root2.querySelector('.luc-mix-card'), '.luc-seg-btn', 'Token 构成').getAttribute('aria-pressed'), 'true')
+  eq('restored composition shows token donut total', root2.querySelector('.luc-donut-value').textContent, compact(all.stats.tokens.totalTokens))
+  await click(app2, btnText(root2.querySelector('.luc-trend-card'), '.luc-seg-btn', '费用'))
+  await click(app2, btnText(root2.querySelector('.luc-trend-card'), '.luc-seg-btn', '柱状'))
+  await click(app2, btnText(root2.querySelector('.luc-mix-card'), '.luc-seg-btn', '费用构成'))
+  await flush(60)
+  eq('switching trend metric back persists cost', dom.window.localStorage.getItem(trendKey), 'cost')
+  eq('switching chart type back persists bars', dom.window.localStorage.getItem(chartKey), 'bar')
+  eq('switching composition metric back persists cost', dom.window.localStorage.getItem(compositionKey), 'cost')
+  await cleanupApp(app2)
+
+  dom.window.localStorage.setItem(trendKey, 'bogus')
+  dom.window.localStorage.setItem(chartKey, 'pie')
+  dom.window.localStorage.setItem(compositionKey, 'bogus')
+  const app3 = await makeApp({ keepStorage: true })
+  const view3 = await renderSlot(app3, 'main')
+  await flush(60)
+  const root3 = view3.container
+  eq('invalid saved trend metric falls back to cost', btnText(root3.querySelector('.luc-trend-card'), '.luc-seg-btn', '费用').getAttribute('aria-pressed'), 'true')
+  eq('invalid saved chart type falls back to bars', root3.querySelector('.luc-trend-card').getAttribute('data-chart-type'), 'bar')
+  eq('invalid saved composition metric falls back to cost', btnText(root3.querySelector('.luc-mix-card'), '.luc-seg-btn', '费用构成').getAttribute('aria-pressed'), 'true')
+  eq('no missing keys during chart choice memory test', app3.missing.size, 0)
+  eq('no errors during chart choice memory test', consoleErrors.length, 0)
+  await cleanupApp(app3)
+}
+
 // 3. stale warning + successful refresh
 {
   const fetchState = makeFetch()
@@ -1232,8 +1288,24 @@ const all = snaps.all
   await click(app, lineButton)
   eq('line toggle becomes pressed', lineButton.getAttribute('aria-pressed'), 'true')
   eq('chart type attribute switches to line', trend().getAttribute('data-chart-type'), 'line')
-  eq('line chart renders one SVG polyline over 168 hourly buckets', trend().querySelectorAll('.luc-line-svg').length, 1)
-  eq('line chart polyline has one coordinate per bucket', trend().querySelector('.luc-line-stroke').getAttribute('points').trim().split(/\s+/).length, 168)
+  eq('line chart renders one SVG over 168 hourly buckets', trend().querySelectorAll('.luc-line-svg').length, 1)
+  const lineStroke = trend().querySelector('.luc-line-stroke')
+  const linePathData = lineStroke.getAttribute('d')
+  eq('line stroke is an SVG path', lineStroke.tagName.toLowerCase(), 'path')
+  check('smoothed line has one cubic segment per bucket interval', linePathData.startsWith('M ') && linePathData.split(' C ').length - 1 === 167, linePathData.slice(0, 120))
+  const lineArea = trend().querySelector('.luc-line-area')
+  eq('line area is an SVG path', lineArea.tagName.toLowerCase(), 'path')
+  check('line area follows the smoothed curve and closes to the baseline', lineArea.getAttribute('d').startsWith(linePathData) && lineArea.getAttribute('d').endsWith(' Z'))
+  const lineNumbers = linePathData.match(/-?\d+(?:\.\d+)?/g).map(Number)
+  const lineYs = [lineNumbers[1]]
+  const lineXs = [lineNumbers[0]]
+  for (let offset = 2; offset < lineNumbers.length; offset += 6) {
+    lineXs.push(lineNumbers[offset], lineNumbers[offset + 2], lineNumbers[offset + 4])
+    lineYs.push(lineNumbers[offset + 1], lineNumbers[offset + 3], lineNumbers[offset + 5])
+  }
+  check('smoothed curve control points stay inside the plot bounds', lineYs.every((value) => value >= 0 && value <= 100) && lineXs.every((value) => value >= 0 && value <= 1000))
+  check('smoothed curve x coordinates advance monotonically', lineXs.every((value, index) => index === 0 || value >= lineXs[index - 1]))
+  check('smoothed curve path has finite numbers', !/NaN|Infinity/.test(linePathData))
   eq('line chart renders one point marker per bucket', trend().querySelectorAll('.luc-line-dot').length, 168)
   eq('line chart replaces bar rectangles', trend().querySelectorAll('.luc-bar').length, 0)
   eq('line chart keeps bucket interaction targets', barCols().length, 168)
@@ -1249,13 +1321,15 @@ const all = snaps.all
   await click(app, lineOther)
   await click(app, btnText(trend(), '.luc-seg-btn', 'Token'))
   eq('token line chart uses token stroke styling', trend().querySelectorAll('.luc-line-stroke.luc-line-token').length, 1)
+  eq('token line chart uses token area styling', trend().querySelectorAll('.luc-line-area.luc-line-area-token').length, 1)
   eq('token line chart uses token point styling', trend().querySelectorAll('.luc-line-dot-token').length, 168)
   check('token line chart aria names Token and line kind', trend().querySelector('.luc-chart-plot').getAttribute('aria-label').includes('Token 折线图') && trend().querySelector('.luc-chart-plot').getAttribute('aria-label').includes('168 个时段'), trend().querySelector('.luc-chart-plot').getAttribute('aria-label'))
   await click(app, btnText(trend(), '.luc-seg-btn', '费用'))
   await resizeChart(960)
   eq('line chart respects reduced width and coarsens to 2-hour grain', grain(), '120')
   eq('line chart keeps one point per bucket after resize', trend().querySelectorAll('.luc-line-dot').length, 84)
-  eq('line chart polyline count follows resized grain', trend().querySelector('.luc-line-stroke').getAttribute('points').trim().split(/\s+/).length, 84)
+  const resizedLineData = trend().querySelector('.luc-line-stroke').getAttribute('d')
+  check('smoothed line segment count follows resized grain', resizedLineData.split(' C ').length - 1 === 83, resizedLineData.slice(0, 120))
 
   await resizeChart(1800)
   await click(app, toolbarButton('近 30 天'))

@@ -736,6 +736,64 @@ window.__ModuleLoader__.load({
       return points
     }
 
+    function smoothTrendPaths(coords) {
+      if (coords.length === 0) return { line: '', area: '' }
+      const first = coords[0]
+      const last = coords[coords.length - 1]
+      if (coords.length === 1) {
+        const x = first.x.toFixed(3)
+        const y = first.y.toFixed(3)
+        return {
+          line: 'M ' + x + ' ' + y,
+          area: 'M ' + x + ' 100 L ' + x + ' ' + y + ' L ' + x + ' 100 Z',
+        }
+      }
+      const n = coords.length
+      const h = []
+      const delta = []
+      for (let i = 0; i < n - 1; i++) {
+        h[i] = coords[i + 1].x - coords[i].x
+        delta[i] = (coords[i + 1].y - coords[i].y) / h[i]
+      }
+      const tangent = new Array(n).fill(0)
+      if (n === 2) {
+        tangent[0] = delta[0]
+        tangent[1] = delta[0]
+      } else {
+        for (let i = 1; i < n - 1; i++) {
+          if (delta[i - 1] * delta[i] <= 0) {
+            tangent[i] = 0
+          } else {
+            const w1 = 2 * h[i] + h[i - 1]
+            const w2 = h[i] + 2 * h[i - 1]
+            tangent[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i])
+          }
+        }
+        const edge = (h0, h1, m0, m1) => {
+          if (m0 === 0) return 0
+          let d = ((2 * h0 + h1) * m0 - h0 * m1) / (h0 + h1)
+          if (d * m0 <= 0) d = 0
+          else if (m0 * m1 <= 0 && Math.abs(d) > 3 * Math.abs(m0)) d = 3 * m0
+          return d
+        }
+        tangent[0] = edge(h[0], h[1], delta[0], delta[1])
+        tangent[n - 1] = edge(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3])
+      }
+      const fmt = (value) => value.toFixed(3)
+      let line = 'M ' + fmt(first.x) + ' ' + fmt(first.y)
+      for (let i = 0; i < n - 1; i++) {
+        const a = coords[i]
+        const b = coords[i + 1]
+        const c1x = a.x + h[i] / 3
+        const c1y = a.y + tangent[i] * h[i] / 3
+        const c2x = b.x - h[i] / 3
+        const c2y = b.y - tangent[i + 1] * h[i] / 3
+        line += ' C ' + fmt(c1x) + ' ' + fmt(c1y) + ' ' + fmt(c2x) + ' ' + fmt(c2y) + ' ' + fmt(b.x) + ' ' + fmt(b.y)
+      }
+      const area = line + ' L ' + fmt(last.x) + ' 100 L ' + fmt(first.x) + ' 100 Z'
+      return { line, area }
+    }
+
     function originLabel(t, origin) {
       const key = ORIGIN_KEYS[origin]
       return key ? t(key) : t('origin.other')
@@ -1033,6 +1091,11 @@ window.__ModuleLoader__.load({
     const DEFAULT_DISPLAY_PREFS = Object.freeze({ metric: 'cost', range: 'all', from: '', to: '' })
     const DISPLAY_RANGES = ['all', '30d', '7d', 'today', 'custom']
     const DASHBOARD_RANGE_KEY = 'dsh.localUsageCost.dashboardRange.v1'
+    const DASHBOARD_TREND_METRIC_KEY = 'dsh.localUsageCost.dashboardTrendMetric.v1'
+    const DASHBOARD_COMPOSITION_METRIC_KEY = 'dsh.localUsageCost.dashboardCompositionMetric.v1'
+    const DASHBOARD_CHART_TYPE_KEY = 'dsh.localUsageCost.dashboardChartType.v1'
+    const DASHBOARD_METRIC_VALUES = ['cost', 'tokens']
+    const DASHBOARD_CHART_TYPES = ['bar', 'line']
 
     function localStorageScope() {
       try {
@@ -1056,6 +1119,22 @@ window.__ModuleLoader__.load({
       if (!RANGES.includes(range)) return
       try {
         localStorageScope()?.setItem(DASHBOARD_RANGE_KEY, range)
+      } catch {}
+    }
+
+    function loadStoredChoice(key, allowed, fallback) {
+      try {
+        const saved = localStorageScope()?.getItem(key)
+        return allowed.includes(saved) ? saved : fallback
+      } catch {
+        return fallback
+      }
+    }
+
+    function saveStoredChoice(key, allowed, value) {
+      if (!allowed.includes(value)) return
+      try {
+        localStorageScope()?.setItem(key, value)
       } catch {}
     }
 
@@ -1815,14 +1894,13 @@ window.__ModuleLoader__.load({
           const y = 100 - ratios[index] * 100
           return { point, x, y, ratio: ratios[index] }
         })
-        const linePoints = coords.map((coord) => coord.x.toFixed(2) + ',' + coord.y.toFixed(2)).join(' ')
-        const areaPoints = coords[0].x.toFixed(2) + ',100 ' + linePoints + ' ' + coords[coords.length - 1].x.toFixed(2) + ',100'
+        const { line: linePath, area: areaPath } = smoothTrendPaths(coords)
         lineLayer = h('div', { className: 'luc-line-layer', 'aria-hidden': true },
           h('svg', { className: 'luc-line-svg', viewBox: '0 0 1000 100', preserveAspectRatio: 'none', focusable: 'false' },
-            h('polygon', { className: cx('luc-line-area', metric === 'tokens' && 'luc-line-area-token'), points: areaPoints }),
-            h('polyline', {
+            h('path', { className: cx('luc-line-area', metric === 'tokens' && 'luc-line-area-token'), d: areaPath }),
+            h('path', {
               className: cx('luc-line-stroke', metric === 'tokens' && 'luc-line-token'),
-              points: linePoints, vectorEffect: 'non-scaling-stroke',
+              d: linePath, vectorEffect: 'non-scaling-stroke',
             })),
           h('div', { className: 'luc-line-dots' }, coords.map((coord) => h('span', {
             key: coord.point.key,
@@ -1926,8 +2004,7 @@ window.__ModuleLoader__.load({
 
 
     function CompositionCard(props) {
-      const { snap, t } = props
-      const [metric, setMetric] = useState('cost')
+      const { snap, t, metric, onMetric } = props
       const stats = snap.stats
       const tokens = stats.tokens
       const rows = bucketRows(tokens, stats.costByBucket)
@@ -1953,7 +2030,7 @@ window.__ModuleLoader__.load({
         h(CardHead, {
           id: 'luc-mix-title', title: t('mix.title'), sub: t('mix.sub'),
           side: h(Segmented, {
-            small: true, ariaLabel: t('mix.metricAria'), value: metric, onChange: setMetric,
+            small: true, ariaLabel: t('mix.metricAria'), value: metric, onChange: onMetric,
             options: [{ id: 'cost', label: t('mix.cost') }, { id: 'tokens', label: t('mix.tokens') }],
           }),
         }),
@@ -2492,14 +2569,33 @@ window.__ModuleLoader__.load({
       const [filter, setFilter] = useState(null)
       const [sort, setSort] = useState({ key: 'costNano', dir: 'desc' })
       const [expandedId, setExpandedId] = useState(null)
-      const [trendMetric, setTrendMetric] = useState('cost')
-      const [chartType, setChartType] = useState('bar')
+      const [trendMetric, setTrendMetricState] = useState(() => loadStoredChoice(DASHBOARD_TREND_METRIC_KEY, DASHBOARD_METRIC_VALUES, 'cost'))
+      const [compositionMetric, setCompositionMetricState] = useState(() => loadStoredChoice(DASHBOARD_COMPOSITION_METRIC_KEY, DASHBOARD_METRIC_VALUES, 'cost'))
+      const [chartType, setChartTypeState] = useState(() => loadStoredChoice(DASHBOARD_CHART_TYPE_KEY, DASHBOARD_CHART_TYPES, 'bar'))
       const tableRef = useRef(null)
 
       function setRange(next) {
         if (!RANGES.includes(next)) return
         setRangeState(next)
         saveDashboardRange(next)
+      }
+
+      function setTrendMetric(next) {
+        if (!DASHBOARD_METRIC_VALUES.includes(next)) return
+        setTrendMetricState(next)
+        saveStoredChoice(DASHBOARD_TREND_METRIC_KEY, DASHBOARD_METRIC_VALUES, next)
+      }
+
+      function setCompositionMetric(next) {
+        if (!DASHBOARD_METRIC_VALUES.includes(next)) return
+        setCompositionMetricState(next)
+        saveStoredChoice(DASHBOARD_COMPOSITION_METRIC_KEY, DASHBOARD_METRIC_VALUES, next)
+      }
+
+      function setChartType(next) {
+        if (!DASHBOARD_CHART_TYPES.includes(next)) return
+        setChartTypeState(next)
+        saveStoredChoice(DASHBOARD_CHART_TYPE_KEY, DASHBOARD_CHART_TYPES, next)
       }
 
       useEffect(() => {
@@ -2579,7 +2675,9 @@ window.__ModuleLoader__.load({
                           snap, t, metric: trendMetric, chartType,
                           onMetric: setTrendMetric, onChartType: setChartType,
                         }),
-                        h(CompositionCard, { snap, t })),
+                        h(CompositionCard, {
+                          snap, t, metric: compositionMetric, onMetric: setCompositionMetric,
+                        })),
                       h('div', { className: 'luc-grid-two' },
                         h(ModelsCard, { snap, t, filter, onFilter }),
                         h(WorkspacesCard, { snap, t, filter, onFilter })),
