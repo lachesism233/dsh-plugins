@@ -640,17 +640,28 @@ window.__ModuleLoader__.load({
     function trendRangeBounds(snap) {
       const range = snap && snap.range ? snap.range : null
       if (range && range.id === '24h' && Number.isFinite(Number(range.startAt)) && Number.isFinite(Number(range.endAt))) {
-        const startMs = Math.floor(Number(range.startAt) / MINUTE_MS) * MINUTE_MS
-        const endMs = Math.ceil(Number(range.endAt) / MINUTE_MS) * MINUTE_MS
-        return { startMs, endMs, spanMinutes: Math.max(1, Math.round((endMs - startMs) / MINUTE_MS)) }
+        const startMs = Number(range.startAt)
+        const endMs = Number(range.endAt)
+        return { startMs, endMs, spanMinutes: Math.max(1, Math.round((endMs - startMs) / MINUTE_MS)), rolling: true }
       }
       const startMs = beijingDayStartMs(snap && snap.range ? snap.range.startDate : '')
       const endMs = beijingDayStartMs(snap && snap.range ? snap.range.endDate : '') + DAY_MS
-      return { startMs, endMs, spanMinutes: Math.max(1, Math.round((endMs - startMs) / MINUTE_MS)) }
+      return { startMs, endMs, spanMinutes: Math.max(1, Math.round((endMs - startMs) / MINUTE_MS)), rolling: false }
+    }
+
+    function trendGridForGrain(snap, grainMinutes) {
+      const bounds = trendRangeBounds(snap)
+      const grainMs = grainMinutes * MINUTE_MS
+      let gridStart = bounds.startMs
+      if (bounds.rolling) {
+        const dayAnchor = beijingDayStartMs(snap.range.startDate)
+        gridStart = dayAnchor + Math.floor((bounds.startMs - dayAnchor) / grainMs) * grainMs
+      }
+      const count = Math.max(1, Math.ceil((bounds.endMs - gridStart) / grainMs))
+      return { gridStart, count, bounds }
     }
 
     function chooseTrendGrain(snap, contentWidth) {
-      const { spanMinutes } = trendRangeBounds(snap)
       const width = Number.isFinite(Number(contentWidth)) && Number(contentWidth) > 0
         ? Number(contentWidth)
         : TREND_FALLBACK_WIDTH
@@ -659,7 +670,7 @@ window.__ModuleLoader__.load({
       const hasMinutes = Boolean(snap && snap.range && (snap.range.id === 'today' || snap.range.id === '24h') && Array.isArray(snap.minutes))
       const candidates = TREND_GRAINS.filter((grain) => grain >= 60 || hasMinutes)
       for (const grain of candidates) {
-        if (Math.ceil(spanMinutes / grain) <= maxBuckets) return grain
+        if (trendGridForGrain(snap, grain).count <= maxBuckets) return grain
       }
       return candidates[candidates.length - 1]
     }
@@ -673,14 +684,15 @@ window.__ModuleLoader__.load({
     }
 
     function buildTrendPoints(snap, grainMinutes) {
-      const { startMs, endMs } = trendRangeBounds(snap)
       const grainMs = grainMinutes * MINUTE_MS
-      const count = Math.max(1, Math.ceil((endMs - startMs) / grainMs))
       const rolling24h = Boolean(snap.range && snap.range.id === '24h')
+      const { gridStart, count, bounds } = trendGridForGrain(snap, grainMinutes)
       const points = []
       for (let index = 0; index < count; index++) {
-        const start = startMs + index * grainMs
-        const end = Math.min(start + grainMs, endMs)
+        // Rolling 24h buckets stay aligned to Beijing clock boundaries; their
+        // first/last bucket may only carry data inside the actual window.
+        const start = gridStart + index * grainMs
+        const end = rolling24h ? start + grainMs : Math.min(start + grainMs, bounds.endMs)
         const date = beijingDateOfMs(start)
         const endDate = beijingDateOfMs(end - 1)
         const multiDay = grainMinutes > 1440
@@ -737,7 +749,7 @@ window.__ModuleLoader__.load({
 
       if (grainMinutes >= 1440 && !rolling24h) {
         for (const day of snap.days || []) {
-          const index = Math.floor((beijingDayStartMs(day.date) - startMs) / grainMs)
+          const index = Math.floor((beijingDayStartMs(day.date) - gridStart) / grainMs)
           if (index < 0 || index >= count) continue
           add(points[index], day)
           if (grainMinutes === 1440) points[index].sessions += day.sessions || 0
@@ -746,7 +758,7 @@ window.__ModuleLoader__.load({
         const source = (rolling24h || grainMinutes < 60) ? (snap.minutes || []) : (snap.hours || [])
         for (const entry of source) {
           if (!entry || !Number.isFinite(entry.time)) continue
-          const index = Math.floor((entry.time - startMs) / grainMs)
+          const index = Math.floor((entry.time - gridStart) / grainMs)
           if (index < 0 || index >= count) continue
           add(points[index], entry)
         }
@@ -865,14 +877,15 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function createUsageStore() {
+    function createUsageStore(options = {}) {
+      const view = options.view === 'badge' ? 'badge' : ''
       const states = {}
       for (const range of RANGES) states[range] = { ...EMPTY_STATE }
       const tickets = {}
       const inflight = {}
       const wanted = new Set()
       const watchers = new Map()
-      const listeners = new Set()
+      const listeners = new Map()
       const doc = typeof document !== 'undefined' ? document : null
       let timer = null
       let visibilityAttached = false
@@ -882,15 +895,17 @@ window.__ModuleLoader__.load({
         return states[range] || states.all
       }
 
-      function emit() {
-        for (const listener of Array.from(listeners)) {
+      function emit(range) {
+        const targets = listeners.get(range)
+        if (!targets) return
+        for (const listener of Array.from(targets)) {
           try { listener() } catch {}
         }
       }
 
       function set(range, patch) {
         states[range] = { ...states[range], ...patch }
-        emit()
+        emit(range)
       }
 
       function onVisibility() {
@@ -930,12 +945,12 @@ window.__ModuleLoader__.load({
         const ticket = (tickets[range] || 0) + 1
         tickets[range] = ticket
         const existing = states[range]
-        set(range, existing.snap
-          ? { status: 'ready', refreshing: true, error: null }
-          : { status: 'loading', refreshing: false, error: null })
+        if (!existing.snap) set(range, { status: 'loading', refreshing: false, error: null })
+        else if (opts.force) set(range, { status: 'ready', refreshing: true, error: null })
         const task = Promise.resolve().then(async () => {
           try {
             const query = new URLSearchParams({ range })
+            if (view) query.set('view', view)
             if (opts.refresh) query.set('refresh', '1')
             const response = await fetch(SNAPSHOT_URL + '?' + query.toString(), {
               method: 'GET',
@@ -970,11 +985,18 @@ window.__ModuleLoader__.load({
         return Promise.all(ranges.map((range) => load(range, { force: true, refresh: opts.rescan === true })))
       }
 
-      function subscribe(listener) {
-        listeners.add(listener)
+      function subscribe(listener, range) {
+        if (!states[range]) range = 'all'
+        let targets = listeners.get(range)
+        if (!targets) {
+          targets = new Set()
+          listeners.set(range, targets)
+        }
+        targets.add(listener)
         startPolling()
         return () => {
-          listeners.delete(listener)
+          targets.delete(listener)
+          if (targets.size === 0) listeners.delete(range)
           if (listeners.size === 0) stopPolling()
         }
       }
@@ -1019,10 +1041,18 @@ window.__ModuleLoader__.load({
         let active = true
         const sync = () => {
           if (!active) return
-          setEntry({ range, ...store.get(range) })
+          const current = store.get(range)
+          setEntry((previous) => {
+            if (previous.range === range
+              && previous.snap === current.snap
+              && previous.status === current.status
+              && previous.refreshing === current.refreshing
+              && previous.error === current.error) return previous
+            return { range, ...current }
+          })
         }
         const release = typeof store.retain === 'function' ? store.retain(range) : () => {}
-        const unsubscribe = store.subscribe(sync)
+        const unsubscribe = store.subscribe(sync, range)
         sync()
         const current = store.get(range)
         if (!current.snap || current.status !== 'ready'
@@ -1816,16 +1846,30 @@ window.__ModuleLoader__.load({
     function TrendCard(props) {
       const { snap, t, metric, chartType, onMetric, onChartType } = props
       const chartRef = useRef(null)
-      const [chartWidth, setChartWidth] = useState(TREND_FALLBACK_WIDTH)
+      const widthRef = useRef(TREND_FALLBACK_WIDTH)
+      const snapRef = useRef(snap)
+      snapRef.current = snap
+      const [, setLayoutTrigger] = useState(0)
       const [hoverKey, setHoverKey] = useState(null)
       const [pinnedKey, setPinnedKey] = useState(null)
+      const [focusKey, setFocusKey] = useState(null)
 
       useEffect(() => {
         const el = chartRef.current
         if (!el) return undefined
         const update = (value) => {
           const width = Number(value)
-          if (Number.isFinite(width) && width > 0) setChartWidth(width)
+          if (!Number.isFinite(width) || width <= 0 || width === widthRef.current) return
+          const previous = widthRef.current
+          const currentSnap = snapRef.current
+          const prevGrain = chooseTrendGrain(currentSnap, previous)
+          const nextGrain = chooseTrendGrain(currentSnap, width)
+          const overflow = (grain, w) => trendGridForGrain(currentSnap, grain).count * TREND_MIN_SLOT_PX
+            > Math.max(120, w - TREND_Y_AXIS_PX) + 0.5
+          widthRef.current = width
+          if (prevGrain !== nextGrain || overflow(prevGrain, previous) !== overflow(prevGrain, width)) {
+            setLayoutTrigger((valueTick) => valueTick + 1)
+          }
         }
         const RO = typeof window !== 'undefined' && typeof window.ResizeObserver === 'function'
           ? window.ResizeObserver
@@ -1853,6 +1897,7 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      const chartWidth = widthRef.current
       const grainMinutes = chooseTrendGrain(snap, chartWidth)
       const grainLabel = trendGrainLabel(t, grainMinutes)
       const points = useMemo(() => buildTrendPoints(snap, grainMinutes), [snap, grainMinutes])
@@ -1860,6 +1905,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         setHoverKey(null)
         setPinnedKey(null)
+        setFocusKey(null)
       }, [grainMinutes, rangeId])
 
       const isDayGrain = grainMinutes === 1440
@@ -1874,6 +1920,8 @@ window.__ModuleLoader__.load({
       const peakAmount = peak === null ? 0 : valueOf(peak)
       const hovered = hoverKey === null ? null : points.find((point) => point.key === hoverKey) || null
       const pinned = pinnedKey === null ? null : points.find((point) => point.key === pinnedKey) || null
+      const rovingPoint = (focusKey === null ? null : points.find((point) => point.key === focusKey)) || peak || points[0] || null
+      const rovingKey = rovingPoint ? rovingPoint.key : null
       const readoutPoint = hovered || pinned || peak || (points.length > 0 ? points[points.length - 1] : null)
       const ticks = [1, 0.75, 0.5, 0.25, 0]
       const step = Math.max(1, Math.ceil(points.length / 8))
@@ -1988,18 +2036,31 @@ window.__ModuleLoader__.load({
           key: point.key,
           'data-start': String(point.startMs),
           'data-date': grainMinutes >= 1440 ? point.date : undefined,
+          'data-chart-index': String(index),
           className: cx('luc-bar-col', highlighted && 'luc-bar-col-active'),
           role: 'button',
-          tabIndex: 0,
+          tabIndex: point.key === rovingKey ? 0 : -1,
           'aria-pressed': isPinned ? 'true' : 'false',
           'aria-label': aria,
           title: aria,
           onMouseEnter: () => setHoverKey(point.key),
           onMouseLeave: () => setHoverKey(null),
-          onFocus: () => setHoverKey(point.key),
+          onFocus: () => { setFocusKey(point.key); setHoverKey(point.key) },
           onBlur: () => setHoverKey(null),
-          onClick: togglePin,
+          onClick: () => { setFocusKey(point.key); togglePin() },
           onKeyDown: (event) => {
+            let nextIndex = null
+            if (event.key === 'ArrowRight' || event.key === 'ArrowDown') nextIndex = Math.min(points.length - 1, index + 1)
+            else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') nextIndex = Math.max(0, index - 1)
+            else if (event.key === 'Home') nextIndex = 0
+            else if (event.key === 'End') nextIndex = points.length - 1
+            if (nextIndex !== null) {
+              event.preventDefault()
+              const parent = event.currentTarget.parentElement
+              const target = parent ? parent.querySelector('[data-chart-index="' + nextIndex + '"]') : null
+              if (target && typeof target.focus === 'function') target.focus()
+              return
+            }
             if (event.key === 'Enter' || event.key === ' ') {
               event.preventDefault()
               togglePin()
@@ -2622,7 +2683,7 @@ window.__ModuleLoader__.load({
 
     function UsageDashboard(props) {
       const t = makeTranslator(props.t)
-      const { store, openSession, prefs } = props
+      const { store, badgeStore, openSession, prefs } = props
       const [range, setRangeState] = useState(() => loadDashboardRange())
       const state = useUsageSnapshot(store, range)
       const snap = state.snap
@@ -2666,6 +2727,7 @@ window.__ModuleLoader__.load({
 
       function onRefresh() {
         if (store && typeof store.refresh === 'function') void store.refresh({ rescan: true })
+        if (badgeStore && typeof badgeStore.refresh === 'function') void badgeStore.refresh({ rescan: true })
       }
 
       function onFilter(next) {
@@ -2716,7 +2778,7 @@ window.__ModuleLoader__.load({
         h('style', null, CSS),
         h('div', { className: 'luc-scroll' },
           h('div', { className: 'luc-content' },
-            h(DashboardHeader, { t, state, onRefresh, store, prefs }),
+            h(DashboardHeader, { t, state, onRefresh, store: badgeStore || store, prefs }),
             h(DashboardToolbar, { t, snap, range, onRange: setRange }),
             warnings.map((warning) => h(WarningBanner, { key: warning.text, tone: warning.tone, text: warning.text })),
             !snap
@@ -3171,6 +3233,7 @@ html[data-platform='darwin'] .luc-header { padding-top: calc(28px + var(--dsh-fr
     function apply(ctx) {
       const t = ctx.locale.bind(NS)
       const store = createUsageStore()
+      const badgeStore = createUsageStore({ view: 'badge' })
       const prefs = createDisplayPrefsStore()
       const openSession = (id) => {
         try {
@@ -3180,7 +3243,10 @@ html[data-platform='darwin'] .luc-header { padding-top: calc(28px + var(--dsh-fr
       }
 
       ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'local-usage-cost: dictionaries')
-      ctx.effect(() => () => store.dispose(), 'local-usage-cost: snapshot store')
+      ctx.effect(() => () => {
+        badgeStore.dispose()
+        store.dispose()
+      }, 'local-usage-cost: snapshot store')
 
       ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
         name: 'sidebar.panellist',
@@ -3195,14 +3261,14 @@ html[data-platform='darwin'] .luc-header { padding-top: calc(28px + var(--dsh-fr
         id: PANEL_ID,
         order: 20,
         locale: NS,
-        inject: () => ({ store, prefs }),
+        inject: () => ({ store: badgeStore, prefs }),
       }, SidebarTrailing))
 
       ctx.slots.inject('main', () => ctx.slots.register({
         name: 'main',
         key: PANEL_ID,
         locale: NS,
-        inject: () => ({ store, prefs, openSession }),
+        inject: () => ({ store, badgeStore, prefs, openSession }),
       }, UsageDashboard))
     }
 

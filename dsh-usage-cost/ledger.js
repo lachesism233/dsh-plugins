@@ -700,3 +700,98 @@ export function buildSnapshot(ledgers, options = {}) {
     pricing: options.pricing || pricingView(null),
   }
 }
+
+// Lightweight snapshot for the sidebar badge: same range semantics and
+// stats/days values as buildSnapshot, without session/model/heatmap payloads.
+export function buildBadgeSnapshot(ledgers, options = {}) {
+  const now = validTime(options.now) ? options.now : Date.now()
+  const range = RANGE_IDS.includes(options.range) ? options.range : 'all'
+  const window = rangeWindow(range, now)
+  const startAt = window.startAt
+
+  const overall = emptyCounter()
+  const dayMap = new Map()
+  const activeDays = new Set()
+  const activeTurns = new Set()
+  const activeSessions = new Set()
+
+  for (const [id, ledger] of ledgers) {
+    for (const sample of ledger.samples) {
+      if (!validTime(sample.time) || sample.time > now) continue
+      if (startAt !== null && sample.time < startAt) continue
+      accumulate(overall, sample)
+      activeSessions.add(id)
+      activeTurns.add(`${id}:${sample.turn}`)
+      const date = beijingDate(sample.time)
+      if (date === null) continue
+      activeDays.add(date)
+      let day = dayMap.get(date)
+      if (!day) {
+        day = {
+          date, costNano: 0, tokens: 0, requests: 0, savedNano: 0,
+          unpricedRequests: 0, unpricedTokens: 0, sessionIds: new Set(),
+        }
+        dayMap.set(date, day)
+      }
+      day.costNano += sample.costNano
+      day.tokens += sample.tokens.totalTokens
+      day.requests += 1
+      day.savedNano += sample.savedNano
+      if (!sample.priced) {
+        day.unpricedRequests += 1
+        day.unpricedTokens += sample.tokens.totalTokens
+      }
+      day.sessionIds.add(id)
+    }
+  }
+
+  const startDate = window.startDate !== null
+    ? window.startDate
+    : (overall.firstAt !== null ? beijingDate(overall.firstAt) : window.endDate)
+  const endDate = window.endDate
+  const days = []
+  if (overall.requests > 0) {
+    for (const date of listDates(startDate, endDate)) {
+      const day = dayMap.get(date)
+      days.push({
+        date,
+        costNano: day ? day.costNano : 0,
+        tokens: day ? day.tokens : 0,
+        requests: day ? day.requests : 0,
+        savedNano: day ? day.savedNano : 0,
+        unpricedRequests: day ? day.unpricedRequests : 0,
+        unpricedTokens: day ? day.unpricedTokens : 0,
+        sessions: day ? day.sessionIds.size : 0,
+      })
+    }
+  }
+
+  return {
+    ok: true,
+    compact: true,
+    snapshotVersion: 5,
+    generatedAt: now,
+    range: {
+      id: range,
+      startAt: window.startAt !== null ? window.startAt : overall.firstAt,
+      endAt: now,
+      startDate,
+      endDate,
+      timezone: TIMEZONE,
+    },
+    currency: CURRENCY,
+    symbol: SYMBOL,
+    timezone: TIMEZONE,
+    incomplete: options.incomplete === true,
+    failedSessions: Number.isSafeInteger(options.failedSessions) ? options.failedSessions : 0,
+    scannedSessions: ledgers.size,
+    stats: {
+      ...copyCounter(overall),
+      sessions: activeSessions.size,
+      turns: activeTurns.size,
+      activeDays: activeDays.size,
+    },
+    days,
+    pricing: options.pricing || pricingView(null),
+  }
+}

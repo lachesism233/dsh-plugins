@@ -4,6 +4,7 @@ import {
   applyEvent,
   applyHeader,
   applyMetadataEvent,
+  buildBadgeSnapshot,
   buildSnapshot,
   createLedger,
 } from './ledger.js'
@@ -28,6 +29,26 @@ export function apply(ctx, config = {}) {
   let scanFailed = false
   let failedSessions = 0
   let rebuildingPromise = null
+  let cacheRevision = 0
+  const snapshotCache = new Map()
+  const priceIds = new WeakMap()
+  let nextPriceId = 1
+
+  function invalidateSnapshots() {
+    cacheRevision += 1
+    snapshotCache.clear()
+  }
+
+  function priceVersionOf(book) {
+    if (!book || typeof book !== 'object') return 0
+    let id = priceIds.get(book)
+    if (!id) {
+      id = nextPriceId
+      nextPriceId += 1
+      priceIds.set(book, id)
+    }
+    return id
+  }
 
   // Inherited history supplies metadata only; its usage already belongs to the parent.
   async function readLedger(record, priceBook) {
@@ -57,15 +78,22 @@ export function apply(ctx, config = {}) {
   function applyLive(id, header, event, priceBook = pricing.getState().book || null) {
     if (!id || !event) return
     let ledger = ledgers.get(id)
+    let changed = false
     if (!ledger) {
       ledger = createLedger(header || { id }, priceBook)
       if (!ledger.meta.id) ledger.meta.id = id
       ledgers.set(id, ledger)
+      changed = true
     } else if (header) {
       applyHeader(ledger, header)
+      changed = true
     }
-    if (typeof event.seq === 'number' && event.seq <= ledger.maxSeq) return
+    if (typeof event.seq === 'number' && event.seq <= ledger.maxSeq) {
+      if (changed) invalidateSnapshots()
+      return
+    }
     applyEvent(ledger, event)
+    invalidateSnapshots()
   }
 
   /**
@@ -114,6 +142,7 @@ export function apply(ctx, config = {}) {
       const pending = scanBuffer
       scanBuffer = []
       for (const [id, header, event] of pending) applyLive(id, header, event, ledgerPriceBook || priceBook)
+      invalidateSnapshots()
       rebuildingPromise = null
     })
     rebuildingPromise = promise
@@ -162,13 +191,39 @@ export function apply(ctx, config = {}) {
   }
 
   function snapshot(options = {}) {
-    return buildSnapshot(ledgers, {
-      range: options.range || 'all',
-      now: Date.now(),
+    const now = Date.now()
+    const range = options.range || 'all'
+    const view = options.view === 'badge' ? 'badge' : 'full'
+    const pState = pricing.getState()
+    const build = () => (view === 'badge' ? buildBadgeSnapshot : buildSnapshot)(ledgers, {
+      range,
+      now,
       incomplete: incompleteNow(),
       failedSessions: failedSessions + (scanFailed ? 1 : 0),
-      pricing: pricingView(pricing.getState(), Date.now()),
+      pricing: pricingView(pState, now),
     })
+    if (range === '24h') return build()
+    const dayKey = new Date(now + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
+    const key = [
+      range, view, cacheRevision, priceVersionOf(pState.book),
+      pState.status || '', pState.error ? 1 : 0, pState.errorAt || 0, dayKey,
+    ].join('|')
+    const cached = snapshotCache.get(key)
+    if (cached) {
+      return {
+        ...cached,
+        generatedAt: now,
+        range: { ...cached.range, endAt: now },
+        pricing: pricingView(pState, now),
+      }
+    }
+    const fresh = build()
+    snapshotCache.set(key, fresh)
+    if (snapshotCache.size > 24) {
+      const oldest = snapshotCache.keys().next().value
+      snapshotCache.delete(oldest)
+    }
+    return fresh
   }
 
   function sendJson(res, status, payload, extraHeaders = {}) {
@@ -204,8 +259,13 @@ export function apply(ctx, config = {}) {
       }
       const refresh = url.searchParams.get('refresh')
       const force = refresh === '1' || refresh === 'true'
+      const view = url.searchParams.get('view')
+      if (view !== null && view !== 'badge' && view !== 'full') {
+        sendJson(res, 400, { ok: false, error: 'invalid-view', allowed: ['full', 'badge'] })
+        return
+      }
       await prepare({ forcePrice: force, rescan: force })
-      const body = JSON.stringify(snapshot({ range }))
+      const body = JSON.stringify(snapshot({ range, view: view === 'badge' ? 'badge' : 'full' }))
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',

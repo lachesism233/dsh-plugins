@@ -5,7 +5,7 @@ import zlib from 'node:zlib'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
-import { applyEvent, buildSnapshot, costNanoFor, createLedger } from '../ledger.js'
+import { applyEvent, buildBadgeSnapshot, buildSnapshot, costNanoFor, createLedger } from '../ledger.js'
 import { PRICE_TTL_MS, parseDeepSeekPricingMarkdown, pricingView } from '../pricing.js'
 
 const require = createRequire(import.meta.url)
@@ -66,6 +66,13 @@ const snaps = {
   '24h': buildSnapshot(ledgers, { now, range: '24h', pricing: pricingMeta }),
   '7d': buildSnapshot(ledgers, { now, range: '7d', pricing: pricingMeta }),
   '30d': buildSnapshot(ledgers, { now, range: '30d', pricing: pricingMeta }),
+}
+const badgeSnaps = {
+  all: buildBadgeSnapshot(ledgers, { now, range: 'all', pricing: pricingMeta }),
+  today: buildBadgeSnapshot(ledgers, { now, range: 'today', pricing: pricingMeta }),
+  '24h': buildBadgeSnapshot(ledgers, { now, range: '24h', pricing: pricingMeta }),
+  '7d': buildBadgeSnapshot(ledgers, { now, range: '7d', pricing: pricingMeta }),
+  '30d': buildBadgeSnapshot(ledgers, { now, range: '30d', pricing: pricingMeta }),
 }
 check('test corpus has usage', snaps.all.stats.requests > 0 && snaps.all.sessions.length > 0)
 
@@ -139,8 +146,10 @@ function makeFetch(options = {}) {
     }
     const u = new URL(String(url), 'http://127.0.0.1:51790/')
     const range = u.searchParams.get('range') || 'all'
+    const view = u.searchParams.get('view')
     if (failing) throw new Error('simulated network failure')
-    const payload = JSON.parse(JSON.stringify(snaps[range] || snaps.all))
+    const source = (view === 'badge' ? badgeSnaps[range] : snaps[range]) || snaps.all
+    const payload = JSON.parse(JSON.stringify(source))
     payload.generatedAt = Date.now()
     return { ok: true, status: 200, async json() { return payload } }
   }
@@ -364,7 +373,7 @@ function btnText(root, selector, text) {
   eq('sidebar trailing exposes default metric in data attribute', costEl.getAttribute('data-luc-sidebar-metric'), 'cost')
   eq('sidebar trailing exposes default range in data attribute', costEl.getAttribute('data-luc-sidebar-range'), 'all')
   check('sidebar trailing tooltip names range, cost, estimate caveat and customization hint', costEl.title.includes('范围：全部') && costEl.title.includes('估算费用：' + yuan(snaps.all.stats.costNano)) && costEl.title.includes('不是实际账单') && costEl.title.includes('自定义角标'), costEl.title)
-  eq('fetch used authenticated same-origin URL', app.fetchCalls[0].url, '/dsh-local-usage/snapshot?range=all')
+  eq('badge fetch uses authenticated same-origin compact URL', app.fetchCalls[0].url, '/dsh-local-usage/snapshot?range=all&view=badge')
   eq('fetch credentials same-origin', app.fetchCalls[0].init.credentials, 'same-origin')
   eq('fetch cache no-store', app.fetchCalls[0].init.cache, 'no-store')
   check('one shared polling interval at 15s for trailing subscribers', intervals.filter((i) => !i.cleared && i.ms === 15000).length === 1, JSON.stringify(intervals))
@@ -384,10 +393,11 @@ const all = snaps.all
   const view = await renderSlot(app, 'main')
   const root = view.container
   await flush()
-  eq('dashboard issues one range=all fetch', app.fetchCalls.filter((c) => c.url.includes('range=all')).length, 1)
+  eq('dashboard issues one full range=all fetch', app.fetchCalls.filter((c) => c.url === '/dsh-local-usage/snapshot?range=all').length, 1)
+  eq('dashboard header badge preview issues one compact range=all fetch', app.fetchCalls.filter((c) => c.url === '/dsh-local-usage/snapshot?range=all&view=badge').length, 1)
   check('dashboard title', root.querySelector('.luc-title').textContent === '用量与费用')
   check('eyebrow present', root.querySelector('.luc-eyebrow').textContent.includes('本机用量账本'))
-  check('range labels present', ['今天', '近 7 天', '近 30 天', '全部'].every((label) => btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', label)))
+  check('range labels present', ['今天', '近 24 小时', '近 7 天', '近 30 天', '全部'].every((label) => btnText(root.querySelector('.luc-toolbar'), '.luc-seg-btn', label)))
   check('range summary shows Beijing date span', root.querySelector('.luc-toolbar-range').textContent.includes(all.range.startDate) && root.querySelector('.luc-toolbar-range').textContent.includes(all.range.endDate) && root.querySelector('.luc-toolbar-range').textContent.includes('北京时间'))
   eq('estimated total cost rendered', root.querySelector('.luc-hero-value').textContent, yuan(all.stats.costNano))
   check('estimate disclaimer is visible', textOf(root.querySelector('.luc-hero-cost')).includes('不是实际账单'))
@@ -403,11 +413,17 @@ const all = snaps.all
   eq('three KPI cards plus hero cost', root.querySelectorAll('.luc-kpi').length, 3)
   check('trend chart has one bar per day including zeros', root.querySelectorAll('.luc-bar-col').length === all.days.length && all.days.length > 0)
   check('trend bars expose per-day aria labels', Array.from(root.querySelectorAll('.luc-bar-col')).every((col) => {
-    return col.getAttribute('role') === 'button' && col.getAttribute('tabindex') === '0'
-      && col.getAttribute('aria-pressed') === 'false'
+    return col.getAttribute('role') === 'button' && col.getAttribute('aria-pressed') === 'false'
       && typeof col.getAttribute('aria-label') === 'string' && col.getAttribute('aria-label').length > 10
       && col.querySelector('.luc-bar') && col.querySelector('.luc-bar').getAttribute('aria-hidden') === 'true'
   }))
+  const initialBars = Array.from(root.querySelectorAll('.luc-trend-card .luc-bar-col'))
+  const initialRoving = initialBars.filter((col) => col.getAttribute('tabindex') === '0')
+  const initialPeakDay = all.days.find((day) => day.costNano === Math.max(...all.days.map((entry) => entry.costNano)))
+  eq('trend chart uses one roving tab stop', initialRoving.length, 1)
+  eq('trend default roving tab stop is the peak day bucket', initialRoving[0].getAttribute('data-date'), initialPeakDay.date)
+  eq('all other trend buckets are untabbable', initialBars.filter((col) => col.getAttribute('tabindex') === '-1').length, initialBars.length - 1)
+  check('trend buckets carry sequential chart indices', initialBars.every((col, index) => col.getAttribute('data-chart-index') === String(index)))
   check('chart readout defaults to peak day', textOf(root.querySelector('.luc-chart-readout')).includes('峰值') && textOf(root.querySelector('.luc-chart-readout')).includes(all.days.find((d) => d.costNano === Math.max(...all.days.map((x) => x.costNano))).date))
   const initialFooter = textOf(root.querySelector('.luc-chart-footer'))
   check('chart footer labels calendar-day average with day count and peak', initialFooter.includes('自然日日均') && initialFooter.includes(`· ${all.days.length} 天（含无用量日）`) && initialFooter.includes('单日最高') && initialFooter.includes(yuan(all.stats.costNano / all.days.length)), initialFooter)
@@ -527,6 +543,7 @@ const all = snaps.all
 
   const latestDay = all.days[all.days.length - 1]
   const latestCol = root.querySelector('.luc-trend-card .luc-bar-col[data-date="' + latestDay.date + '"]')
+  const rovingBeforeFocus = root.querySelector('.luc-trend-card .luc-bar-col[tabindex="0"]')
   await focusElement(app, latestCol)
   check('focusing a bar via keyboard shows that day in the readout', textOf(root.querySelector('.luc-chart-readout')).includes(latestDay.date) && !textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值'), textOf(root.querySelector('.luc-chart-readout')))
   await keyDown(app, latestCol, 'Enter')
@@ -538,6 +555,25 @@ const all = snaps.all
   await click(app, latestCol)
   eq('clicking the pinned bar unpins it', latestCol.getAttribute('aria-pressed'), 'false')
   check('unpinning restores the token peak label', textOf(root.querySelector('.luc-chart-readout')).startsWith('峰值') && textOf(root.querySelector('.luc-chart-readout')).includes(tokenPeak.date))
+  eq('focusing a bar moves the roving tab stop to it', latestCol.getAttribute('tabindex'), '0')
+  if (rovingBeforeFocus !== latestCol) eq('previous roving bar becomes untabbable after focus', rovingBeforeFocus.getAttribute('tabindex'), '-1')
+  const previousDay = all.days[all.days.length - 2]
+  const previousCol = root.querySelector('.luc-trend-card .luc-bar-col[data-date="' + previousDay.date + '"]')
+  await keyDown(app, latestCol, 'ArrowLeft')
+  check('ArrowLeft moves focus to the previous bucket and updates readout', dom.window.document.activeElement === previousCol && textOf(root.querySelector('.luc-chart-readout')).includes(previousDay.date), textOf(root.querySelector('.luc-chart-readout')))
+  eq('ArrowLeft moves roving tabindex', previousCol.getAttribute('tabindex') + ':' + latestCol.getAttribute('tabindex'), '0:-1')
+  await keyDown(app, previousCol, 'ArrowRight')
+  check('ArrowRight moves focus back to the next bucket', dom.window.document.activeElement === latestCol)
+  await keyDown(app, latestCol, 'ArrowRight')
+  check('ArrowRight clamps at the last bucket', dom.window.document.activeElement === latestCol)
+  await keyDown(app, latestCol, 'Home')
+  const firstCol = root.querySelector('.luc-trend-card .luc-bar-col[data-chart-index="0"]')
+  check('Home moves focus and readout to the first bucket', dom.window.document.activeElement === firstCol && textOf(root.querySelector('.luc-chart-readout')).includes(all.days[0].date) && firstCol.getAttribute('tabindex') === '0')
+  await keyDown(app, firstCol, 'ArrowLeft')
+  check('ArrowLeft clamps at the first bucket', dom.window.document.activeElement === firstCol)
+  await keyDown(app, firstCol, 'End')
+  check('End moves focus back to the last bucket', dom.window.document.activeElement === latestCol && latestCol.getAttribute('tabindex') === '0')
+  await act(async () => { latestCol.blur(); await delay(20) })
 
   const mixTokenBtn = btnText(root.querySelector('.luc-mix-card'), '.luc-seg-btn', 'Token 构成')
   await click(app, mixTokenBtn)
@@ -749,11 +785,12 @@ const all = snaps.all
     return d.toISOString().slice(5, 10) + ' ' + String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0')
   }
   const rolling = snaps['24h']
-  const alignedStart = Math.floor(rolling.range.startAt / 60000) * 60000
-  const alignedEnd = Math.ceil(rolling.range.endAt / 60000) * 60000
-  const rollingSpanMinutes = Math.round((alignedEnd - alignedStart) / 60000)
-  const expectedHourlyBuckets = Math.ceil(rollingSpanMinutes / 30)
-  const app = await makeApp()
+  const grainMs = 30 * 60000
+  const dayStartMs = Date.parse(rolling.range.startDate + 'T00:00:00+08:00')
+  const gridStart = dayStartMs + Math.floor((rolling.range.startAt - dayStartMs) / grainMs) * grainMs
+  const expectedHourlyBuckets = Math.ceil((rolling.range.endAt - gridStart) / grainMs)
+  const fetchState = makeFetch()
+  const app = await makeApp({ fetchState })
   const view = await renderSlot(app, 'main')
   const root = view.container
   await flush(60)
@@ -771,10 +808,33 @@ const all = snaps.all
     eq('24h dashboard session rows match rolling snapshot', root.querySelectorAll('.luc-table-row').length, rolling.sessions.length)
     eq('24h trend keeps 30-minute grain at fallback width', root.querySelector('.luc-trend-card').getAttribute('data-grain'), '30')
     eq('24h trend bucket count follows rolling window span', root.querySelectorAll('.luc-trend-card .luc-bar-col').length, expectedHourlyBuckets)
-    check('24h trend first bucket starts at minute-aligned rolling start', Number(root.querySelector('.luc-trend-card .luc-bar-col').getAttribute('data-start')) === alignedStart && alignedStart > rolling.range.startAt - 60000 && alignedStart <= rolling.range.startAt)
+    check('24h trend first bucket aligns to a Beijing 30-minute clock boundary', Number(root.querySelector('.luc-trend-card .luc-bar-col').getAttribute('data-start')) === gridStart && (gridStart - dayStartMs) % grainMs === 0 && gridStart <= rolling.range.startAt && gridStart > rolling.range.startAt - grainMs, `${gridStart} vs ${rolling.range.startAt}`)
     check('24h trend labels include both dates and time', /\d{2}-\d{2} \d{2}:\d{2}/.test(textOf(root.querySelector('.luc-trend-card'))))
     check('24h trend footer reports dynamic bucket count', textOf(root.querySelector('.luc-chart-footer')).includes('时段均') && textOf(root.querySelector('.luc-chart-footer')).includes(`${expectedHourlyBuckets} 个时段`), textOf(root.querySelector('.luc-chart-footer')))
     check('24h readout includes a clock bucket range', /\d{2}:\d{2}–\d{2}:\d{2}/.test(textOf(root.querySelector('.luc-chart-readout'))), textOf(root.querySelector('.luc-chart-readout')))
+    const pinBar = Array.from(root.querySelectorAll('.luc-trend-card .luc-bar-col')).find((bar) => !bar.classList.contains('luc-bar-col-active'))
+    const pinStart = pinBar.getAttribute('data-start')
+    await click(app, pinBar)
+    check('24h bucket selected before refresh is pinned', pinBar.getAttribute('aria-pressed') === 'true' && textOf(root.querySelector('.luc-chart-readout')).startsWith('已固定'))
+    const phase = ((rolling.range.startAt - gridStart) % grainMs + grainMs) % grainMs
+    const remaining = grainMs - phase
+    const shiftMs = remaining > 2 ? Math.max(1, Math.min(1000, Math.floor(remaining / 2))) : 0
+    fetchState.setHandler(async (url) => {
+      const u = new URL(url, 'http://127.0.0.1:51790/')
+      if (u.searchParams.get('range') !== '24h' || u.searchParams.get('view') === 'badge') return null
+      const shifted = JSON.parse(JSON.stringify(rolling))
+      shifted.range.startAt += shiftMs
+      shifted.range.endAt += shiftMs
+      shifted.generatedAt = Date.now()
+      return { ok: true, status: 200, async json() { return shifted } }
+    })
+    await click(app, root.querySelector('.luc-refresh'))
+    await flush(100)
+    check('24h window refreshes with a moving now', app.fetchCalls.slice(-4).some((call) => call.url.includes('range=24h') && call.url.includes('refresh=1')))
+    eq('24h clock grid stays put after refresh', Number(root.querySelector('.luc-trend-card .luc-bar-col').getAttribute('data-start')), gridStart)
+    const refreshedPin = root.querySelector('.luc-trend-card .luc-bar-col[data-start="' + pinStart + '"]')
+    check('pinned 24h bucket survives a rolling-window refresh', refreshedPin && refreshedPin.getAttribute('aria-pressed') === 'true' && textOf(root.querySelector('.luc-chart-readout')).startsWith('已固定'))
+    await click(app, refreshedPin)
     await click(app, btnText(root.querySelector('.luc-trend-card'), '.luc-seg-btn', '折线'))
     eq('24h line chart renders smooth SVG path', root.querySelectorAll('.luc-trend-card .luc-line-stroke').length, 1)
     eq('24h line chart point count follows rolling buckets', root.querySelectorAll('.luc-trend-card .luc-line-dot').length, expectedHourlyBuckets)
@@ -889,6 +949,7 @@ const all = snaps.all
   }
 
   eq('customization shares one all snapshot fetch', app.fetchCalls.filter((c) => c.url === '/dsh-local-usage/snapshot?range=all').length, 1)
+  eq('sidebar badge and preview share one compact all fetch', app.fetchCalls.filter((c) => c.url === '/dsh-local-usage/snapshot?range=all&view=badge').length, 1)
   eq('default badge includes visible range and cost', costEl().textContent, '全部 · ' + yuan(all.stats.costNano))
   eq('default display preferences are not persisted until changed', dom.window.localStorage.getItem('dsh.localUsageCost.sidebarDisplay.v1'), null)
   check('display settings start closed', details() && details().open === false)
@@ -949,7 +1010,8 @@ const all = snaps.all
   eq('24h cost badge uses exact rolling snapshot stats', costEl().textContent, '近24小时 · ' + yuan(rolling.stats.costNano))
   eq('sidebar badge data attribute records 24h', costEl().getAttribute('data-luc-sidebar-range'), '24h')
   eq('24h range preference persisted', stored().range, '24h')
-  check('sidebar loads rolling 24h snapshot when selected', app.fetchCalls.some((call) => call.url.endsWith('range=24h')))
+  check('sidebar loads compact rolling 24h snapshot when selected', app.fetchCalls.some((call) => call.url === '/dsh-local-usage/snapshot?range=24h&view=badge'))
+  check('sidebar 24h selection does not request the full 24h payload', !app.fetchCalls.some((call) => call.url === '/dsh-local-usage/snapshot?range=24h'))
   check('24h badge title names rolling range with exact window times', costEl().title.includes(`范围：近 24 小时（${formatShortTime(rolling.range.startAt)} → ${formatShortTime(rolling.range.endAt)}，北京时间）`) && costEl().title.includes('估算费用：' + yuan(rolling.stats.costNano)), costEl().title)
   eq('popover preview follows 24h selection', preview().textContent, costEl().textContent)
   await click(app, valueButton('显示指标', 'Token'))
@@ -1428,6 +1490,38 @@ const all = snaps.all
   eq('no React errors during adaptive chart tests', consoleErrors.length, 0)
   await cleanupApp(app)
   uninstallResizeObserver()
+}
+
+// 9. background polling stays quiet and badge uses its own compact channel
+{
+  const fetchState = makeFetch()
+  const app = await makeApp({ fetchState })
+  const view = await renderSlot(app, 'main')
+  const root = view.container
+  const trailing = await renderSlot(app, 'sidebar.panellist.trailing', { wide: true, active: false })
+  await flush(60)
+  check('background poll test has compact sidebar request', fetchState.calls.some((call) => call.url === '/dsh-local-usage/snapshot?range=all&view=badge'))
+  check('sidebar compact snapshot renders full badge value', trailing.container.querySelector('[data-luc-sidebar-cost]').textContent === '全部 · ' + yuan(all.stats.costNano))
+  const timer = intervals.find((entry) => !entry.cleared && entry.ms === 15000)
+  check('background poll timer is active', Boolean(timer))
+  let release = null
+  const gate = new Promise((resolve) => { release = resolve })
+  fetchState.setHandler(async (url) => {
+    if (!url.includes('view=badge') && url.endsWith('range=all')) await gate
+    return null
+  })
+  const before = fetchState.calls.length
+  await act(async () => {
+    timer.fn()
+    await delay(25)
+  })
+  check('background poll issued pending requests', fetchState.calls.length > before)
+  check('background poll keeps dashboard controls idle while in flight', root.querySelector('.luc-refresh').disabled === false && !textOf(root.querySelector('.luc-synced')).includes('正在同步'), textOf(root.querySelector('.luc-synced')))
+  release()
+  await flush(60)
+  check('background poll completes without stale or error banner', !root.querySelector('.luc-banner') && root.querySelector('.luc-refresh').disabled === false)
+  eq('no console errors after background polling', consoleErrors.length, 0)
+  await cleanupApp(app)
 }
 
 console.log(`client checks: ${checks - failures}/${checks} passed`)

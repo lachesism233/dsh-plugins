@@ -6,6 +6,7 @@ import {
   applyEvent,
   applyHeader,
   beijingDate,
+  buildBadgeSnapshot,
   buildSnapshot,
   costNanoFor,
   createLedger,
@@ -320,6 +321,19 @@ eq('empty sessions', emptySnap.stats.sessions, 0)
 eq('empty days is empty', emptySnap.days.length, 0)
 eq('incomplete propagates', emptySnap.incomplete, true)
 eq('failedSessions propagates', emptySnap.failedSessions, 2)
+
+for (const range of ['all', '30d', '7d', '24h', 'today']) {
+  const full = buildSnapshot(ledgers, { now, range, incomplete: true, failedSessions: 2, pricing: pricingMeta() })
+  const badge = buildBadgeSnapshot(ledgers, { now, range, incomplete: true, failedSessions: 2, pricing: pricingMeta() })
+  eq(`badge ${range} compact marker`, badge.compact, true)
+  eq(`badge ${range} stats match full snapshot`, JSON.stringify(badge.stats), JSON.stringify(full.stats))
+  eq(`badge ${range} days match full snapshot`, JSON.stringify(badge.days), JSON.stringify(full.days))
+  eq(`badge ${range} range matches full snapshot`, JSON.stringify(badge.range), JSON.stringify(full.range))
+  eq(`badge ${range} incomplete flags`, badge.incomplete + ':' + badge.failedSessions, true + ':2')
+  eq(`badge ${range} pricing metadata matches`, JSON.stringify(badge.pricing), JSON.stringify(full.pricing))
+  check(`badge ${range} omits heavy analytics arrays`, ['sessions', 'models', 'workspaces', 'origins', 'heatmap', 'hours', 'minutes'].every((key) => !(key in badge)))
+  check(`badge ${range} payload smaller than full snapshot`, Buffer.byteLength(JSON.stringify(badge)) < Buffer.byteLength(JSON.stringify(full)))
+}
 
 // Range filtering is a closed window: future-dated samples do not leak into 7d/30d totals
 // while disappearing from days/heatmap; totals, days and heatmap stay in agreement.

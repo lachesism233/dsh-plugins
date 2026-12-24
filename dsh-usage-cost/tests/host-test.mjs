@@ -203,8 +203,22 @@ const baseEntries = () => [
   eq('405 Allow header', post.headers.Allow, 'GET, HEAD')
   const bad = await c.getJson('1y')
   eq('invalid range 400', bad.status, 400)
-  eq('invalid range error code', bad.json.error, 'invalid-range')
+eq('invalid range error code', bad.json.error, 'invalid-range')
 eq('invalid range allowed list', bad.json.allowed.join(','), 'all,30d,7d,24h,today')
+const badView = await c.call('GET', SNAPSHOT_ROUTE + '?range=all&view=everything')
+eq('invalid view 400', badView.status, 400)
+eq('invalid view error code', JSON.parse(badView.body).error, 'invalid-view')
+const badgeRes = await c.call('GET', SNAPSHOT_ROUTE + '?range=all&view=badge')
+const badge = JSON.parse(badgeRes.body)
+eq('badge view status', badgeRes.status, 200)
+eq('badge view marks compact payload', badge.compact, true)
+eq('badge view stats match full snapshot', JSON.stringify(badge.stats), JSON.stringify(snap.stats))
+eq('badge view days match full snapshot', JSON.stringify(badge.days), JSON.stringify(snap.days))
+check('badge view omits heavy arrays', ['sessions', 'models', 'workspaces', 'origins', 'heatmap', 'hours', 'minutes'].every((key) => !(key in badge)))
+check('badge response is smaller than full snapshot', Number(badgeRes.headers['Content-Length']) < Number(res.headers['Content-Length']), `${badgeRes.headers['Content-Length']} vs ${res.headers['Content-Length']}`)
+const badgeHead = await c.call('HEAD', SNAPSHOT_ROUTE + '?range=all&view=badge')
+eq('HEAD badge view status', badgeHead.status, 200)
+eq('HEAD badge view empty body', badgeHead.body, '')
 
   const liveHeader = { id: 'session-live', createdAt: now, cwd: 'C:\\live', origin: 'user', version: 4 }
   const liveEvents = [
