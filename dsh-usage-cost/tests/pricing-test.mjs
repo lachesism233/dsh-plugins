@@ -4,13 +4,22 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  DEFAULT_USD_CNY_RATE,
+  MODEL_CATALOG_RETRY_MS,
+  MODEL_CATALOG_TTL_MS,
+  MODEL_CATALOG_URL,
   PRICE_RETRY_MS,
   PRICE_TTL_MS,
+  catalogView,
+  createModelCatalogService,
   createPricingService,
   normalizeModelName,
   parseDeepSeekPricingMarkdown,
+  parseModelsDevCatalog,
   pricingView,
+  resolveCatalogPrice,
   resolveModelPrice,
+  resolveUsdCnyRate,
 } from '../pricing.js'
 import { costNanoFor, priceUsage } from '../ledger.js'
 
@@ -289,6 +298,155 @@ eq('second concurrent caller gets fresh', second.status, 'fresh')
 eq('later caller reuses book', third.book, first.book)
 
 await fs.rm(temp, { recursive: true, force: true })
+
+// models.dev catalog: normalize provider/model entries, tier prices, free models and cache lifecycle.
+const catalogSource = {
+  'opencode-go': {
+    models: {
+      'gpt-6-luna': {
+        id: 'gpt-6-luna', name: 'GPT-6 Luna',
+        cost: {
+          input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125,
+          tiers: [{ input: 0.2, output: 0.75, cache_read: 0.02, cache_write: 0.25, tier: { type: 'context', size: 272000 } }],
+        },
+      },
+      'hy4-flash': { id: 'hy4-flash', name: 'Hy4 Flash', cost: { input: 0.07, output: 0.281, cache_read: 0.003 } },
+      'free-model': { id: 'free-model', name: 'Free', cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 } },
+      'no-price': { id: 'no-price', name: 'No Price' },
+    },
+  },
+  'OpenAI': {
+    models: {
+      'shared-model': { id: 'shared-model', name: 'Shared', cost: { input: 1, output: 2 } },
+      'cache-prefixed': { id: 'cache-prefixed', name: 'Cache', cost: { input: 2, output: 4, cacheRead: 0.5, cacheWrite: 0.25 } },
+    },
+  },
+}
+const catalog = parseModelsDevCatalog(catalogSource, { fetchedAt: 1_000, ttlMs: 60_000 })
+eq('catalog schema', catalog.schemaVersion, 1)
+eq('catalog provider count', catalog.providerCount, 2)
+eq('catalog model count', catalog.modelCount, 6)
+eq('catalog priced model count', catalog.pricedModels, 5)
+eq('catalog normalized provider key', Boolean(catalog.providers['opencode-go']), true)
+eq('catalog normalized uppercase provider key', Boolean(catalog.providers.openai), true)
+eq('catalog resolves provider + model', resolveCatalogPrice({ catalog }, 'opencode-go', 'gpt-6-luna').id, 'gpt-6-luna')
+eq('catalog provider lookup is normalized', resolveCatalogPrice({ catalog }, 'OpenCode_Go', 'gpt-6-luna').id, 'gpt-6-luna')
+eq('catalog accepts model prefixed with provider', resolveCatalogPrice({ catalog }, 'opencode-go', 'opencode-go/gpt-6-luna').id, 'gpt-6-luna')
+eq('catalog does not cross providers', resolveCatalogPrice({ catalog }, 'opencode-go', 'shared-model'), null)
+eq('catalog resolves other provider model', resolveCatalogPrice({ catalog }, 'openai', 'shared-model').cost.input, 1)
+eq('catalog missing cost stays unpriced', resolveCatalogPrice({ catalog }, 'opencode-go', 'no-price'), null)
+eq('catalog free model is priced at zero', resolveCatalogPrice({ catalog }, 'opencode-go', 'free-model').cost.input, 0)
+eq('catalog missing cache_write defaults to zero', resolveCatalogPrice({ catalog }, 'opencode-go', 'hy4-flash').cost.cacheWrite, 0)
+eq('catalog camelCase cache rates accepted', resolveCatalogPrice({ catalog }, 'openai', 'cache-prefixed').cost.cacheRead, 0.5)
+eq('catalog tier normalized', resolveCatalogPrice({ catalog }, 'opencode-go', 'gpt-6-luna').cost.tiers[0].inputTokensAbove, 272000)
+eq('catalog tier input rate', resolveCatalogPrice({ catalog }, 'opencode-go', 'gpt-6-luna').cost.tiers[0].input, 0.2)
+eq('catalog fetchedAt preserved', catalog.fetchedAt, 1_000)
+eq('catalog expiry follows ttl', catalog.expiresAt, 61_000)
+let invalidCatalog = false
+try { parseModelsDevCatalog('{bad json') } catch { invalidCatalog = true }
+eq('catalog rejects invalid JSON', invalidCatalog, true)
+const nestedCatalog = parseModelsDevCatalog({ providers: { x: { models: { m: { cost: { input: 1, output: 2 } } } } } })
+eq('catalog accepts wrapped providers payload', Object.keys(nestedCatalog.providers.x).join(','), 'm')
+eq('rate defaults to 7.2', resolveUsdCnyRate({}), DEFAULT_USD_CNY_RATE)
+eq('rate reads DSH_USAGE_USD_CNY', resolveUsdCnyRate({ DSH_USAGE_USD_CNY: '7.35' }), 7.35)
+eq('invalid rate falls back to default', resolveUsdCnyRate({ DSH_USAGE_USD_CNY: '-1' }), DEFAULT_USD_CNY_RATE)
+
+// Catalog price calculation: flat USD rates converted to CNY nano; tier threshold uses input+read+write.
+const catalogBook = { models: [], catalog, usdCnyRate: 7.2 }
+const sampleTime = Date.parse('2026-12-24T10:00:00+08:00')
+const gptQuote = priceUsage('gpt-6-luna', { input: 3, read: 0, write: 71053, output: 9 }, sampleTime, catalogBook, 'opencode-go')
+eq('catalog price marks priced', gptQuote.priced, true)
+eq('catalog pricingModel', gptQuote.pricingModel, 'gpt-6-luna')
+eq('catalog pricingVersion', gptQuote.pricingVersion, 'GPT-6 Luna')
+eq('catalog input nanos', gptQuote.inputNano, Math.round(3 * 0.1 * 7.2 * 1000))
+eq('catalog cache write nanos', gptQuote.cacheWriteNano, Math.round(71053 * 0.125 * 7.2 * 1000))
+eq('catalog output nanos', gptQuote.outputNano, Math.round(9 * 0.5 * 7.2 * 1000))
+eq('catalog cost is sum of buckets', gptQuote.costNano, gptQuote.inputNano + gptQuote.cacheReadNano + gptQuote.cacheWriteNano + gptQuote.outputNano)
+const tierQuote = priceUsage('gpt-6-luna', { input: 272001, read: 0, write: 0, output: 1 }, sampleTime, catalogBook, 'opencode-go')
+eq('catalog tier activates above threshold', tierQuote.inputNano, Math.round(272001 * 0.2 * 7.2 * 1000))
+eq('catalog tier output rate applies', tierQuote.outputNano, Math.round(1 * 0.75 * 7.2 * 1000))
+const boundaryQuote = priceUsage('gpt-6-luna', { input: 272000, read: 0, write: 0, output: 1 }, sampleTime, catalogBook, 'opencode-go')
+eq('catalog tier is strict above threshold', boundaryQuote.inputNano, Math.round(272000 * 0.1 * 7.2 * 1000))
+const freeQuote = priceUsage('free-model', { input: 1000, read: 2000, write: 100, output: 500 }, sampleTime, catalogBook, 'opencode-go')
+eq('catalog free model is priced', freeQuote.priced, true)
+eq('catalog free model zero cost', freeQuote.costNano, 0)
+eq('catalog wrong provider remains unpriced', priceUsage('gpt-6-luna', { input: 3, read: 0, write: 0, output: 9 }, sampleTime, catalogBook, 'other-provider').priced, false)
+const officialPriorityBook = { ...book, catalog, usdCnyRate: 7.2 }
+const officialQuote = priceUsage('deepseek-v4.1-flash', { input: 1_000_000, read: 0, write: 0, output: 1_000_000 }, Date.parse('2026-12-17T10:00:00+08:00'), officialPriorityBook, 'opencode-go')
+const officialOnly = priceUsage('deepseek-v4.1-flash', { input: 1_000_000, read: 0, write: 0, output: 1_000_000 }, Date.parse('2026-12-17T10:00:00+08:00'), book, 'opencode-go')
+eq('official DeepSeek price wins over catalog', officialQuote.costNano, officialOnly.costNano)
+eq('official DeepSeek pricingModel preserved', officialQuote.pricingModel, 'deepseek-flash')
+
+const catalogTemp = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-usage-cost-catalog-'))
+const catalogCache = path.join(catalogTemp, 'models-dev-pricing.json')
+let catalogClock = 1_000_000
+let catalogFetches = 0
+let catalogPayload = JSON.stringify(catalogSource)
+let catalogFail = false
+const catalogSvc = createModelCatalogService({
+  cachePath: catalogCache, now: () => catalogClock, logger: { warn() {} },
+  fetchImpl: async (url) => {
+    catalogFetches += 1
+    eq('catalog fetch URL', url, MODEL_CATALOG_URL)
+    if (catalogFail) throw new Error('simulated catalog failure')
+    return { ok: true, status: 200, headers: { get: () => null }, async text() { return catalogPayload } }
+  },
+})
+eq('catalog initially unavailable', catalogSvc.getState().status, 'unavailable')
+const firstCatalog = await catalogSvc.ensureFresh()
+eq('catalog fetched once', catalogFetches, 1)
+eq('catalog state fresh', firstCatalog.status, 'fresh')
+eq('catalog loaded providers', firstCatalog.catalog.providerCount, 2)
+const persistedCatalog = JSON.parse(await fs.readFile(catalogCache, 'utf8'))
+eq('catalog cache schema', persistedCatalog.schemaVersion, 1)
+eq('catalog cache fetchedAt', persistedCatalog.fetchedAt, catalogClock)
+eq('catalog cache expiry uses catalog ttl', persistedCatalog.expiresAt, catalogClock + MODEL_CATALOG_TTL_MS)
+const secondCatalog = await catalogSvc.ensureFresh()
+eq('fresh catalog reused without fetch', catalogFetches, 1)
+eq('fresh catalog keeps same object', secondCatalog.catalog, firstCatalog.catalog)
+let cachedFetches = 0
+const cachedSvc = createModelCatalogService({
+  cachePath: catalogCache, now: () => catalogClock, logger: { warn() {} },
+  fetchImpl: async () => {
+    cachedFetches += 1
+    return { ok: true, status: 200, headers: { get: () => null }, async text() { return catalogPayload } }
+  },
+})
+const loadedCached = await cachedSvc.ensureFresh()
+eq('fresh catalog cache survives restart without network', cachedFetches, 0)
+eq('cached catalog resolves prices', resolveCatalogPrice(loadedCached, 'opencode-go', 'gpt-6-luna').id, 'gpt-6-luna')
+const catalogMeta = catalogView(firstCatalog, catalogClock, { usdCnyRate: 7.3 })
+eq('catalog view rate', catalogMeta.usdCnyRate, 7.3)
+eq('catalog view source', catalogMeta.source, 'models.dev')
+eq('catalog view priced count', catalogMeta.pricedModels, 5)
+eq('catalog view currency', catalogMeta.currency, 'USD')
+
+catalogClock += MODEL_CATALOG_TTL_MS + 1
+catalogPayload = JSON.stringify({ ...catalogSource, 'opencode-go': { models: { ...catalogSource['opencode-go'].models, 'new-model': { id: 'new-model', cost: { input: 0.2, output: 0.4 } } } } })
+const expired = await cachedSvc.ensureFresh()
+eq('expired catalog fetches again', cachedFetches, 1)
+eq('expired catalog refreshed to fresh', expired.status, 'fresh')
+eq('refreshed catalog includes new model', resolveCatalogPrice(expired, 'opencode-go', 'new-model').id, 'new-model')
+catalogFail = true
+catalogClock += MODEL_CATALOG_TTL_MS + 1
+const failedRefresh = await catalogSvc.ensureFresh()
+eq('failed catalog refresh keeps stale catalog', failedRefresh.catalog.providerCount, 2)
+eq('failed catalog refresh marks stale', failedRefresh.status, 'stale')
+eq('failed catalog refresh records error', Boolean(failedRefresh.error), true)
+const failedCount = catalogFetches
+await catalogSvc.ensureFresh()
+eq('catalog retry respects cooldown', catalogFetches, failedCount)
+catalogClock += MODEL_CATALOG_RETRY_MS + 1
+catalogFail = false
+const recovered = await catalogSvc.ensureFresh()
+eq('catalog recovers after cooldown', recovered.status, 'fresh')
+eq('catalog recovery clears error', recovered.error, null)
+const forcedBefore = catalogFetches
+await catalogSvc.ensureFresh({ force: true })
+eq('forced catalog refresh bypasses fresh cache', catalogFetches, forcedBefore + 1)
+catalogSvc.dispose()
+cachedSvc.dispose()
+await fs.rm(catalogTemp, { recursive: true, force: true })
 
 console.log(`pricing checks: ${checks - failures}/${checks} passed`)
 if (failures > 0) { console.log('FAILURES', failures); process.exit(1) }

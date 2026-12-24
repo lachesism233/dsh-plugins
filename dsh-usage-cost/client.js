@@ -40,7 +40,7 @@ window.__ModuleLoader__.load({
       emptyTitle: '这段时间还没有用量记录',
       emptyBody: '换一个时间范围，或者先和 DSH 聊两句。',
       estimateTag: '估算',
-      estimateNote: '按 DeepSeek 公开牌价回溯估算，不是实际账单',
+      estimateNote: '按公开牌价与模型目录价回溯估算，不是实际账单',
       'cost.label': '估算总费用',
       'cost.avgDay': '活跃日均花费 {value}（{n} 个有用量日）',
       'cost.avgSession': '平均每会话 {value}',
@@ -183,36 +183,42 @@ window.__ModuleLoader__.load({
       'detail.lastUsage': '最近用量',
       'detail.id': '会话 ID',
       'detail.inherited': '已排除从父会话继承的历史用量，避免重复计费；继承的标题与模型上下文仍然保留',
-      'detail.unpriced': '其中 {n} 次调用未匹配到官方牌价，费用未计入。',
+      'detail.unpriced': '其中 {n} 次调用未匹配到可用牌价，费用未计入。',
       'detail.cacheHit': '缓存命中率 {pct}',
       'detail.activeDays': '活跃 {n} 天',
       'detail.open': '打开会话',
       'detail.openHint': '离开账本，打开这条会话的对话',
       'detail.total': '合计',
-      'method.summary': '数据口径、官方牌价与已知限制',
+      'method.summary': '数据口径、牌价、模型目录与已知限制',
       'method.sourceTitle': '数据从哪来',
       'method.sourceBody': '只读取本机会话日志（包含主会话、子代理与其他来源）。Host 启动或插件加载时扫描一次；当前进程的会话通过持久事件实时追加。点击「刷新」会重新读取全部会话的 live-preferred 快照并补放扫描期间的实时事件，因此也能纳入其他进程的改动、已关闭会话的变化和已删除的会话。',
       'method.tokenTitle': 'Token 怎么算',
       'method.tokenBody': '与内置 tokenUsage 投影一致：取 assistant/message 的最终上报 usage；同一 (turn, step) 的采样互相替换，llm/retry-started 之后的重试另计。未缓存输入、缓存读取、缓存写入、输出互不重叠；reasoningTokens 已包含在输出中，不重复计费。同一 (turn, step) 的重复结算若四个桶完全相同，保留首次结算的时间与路线，不重算费用；缺少有效时间戳的用量样本不计入。',
       'method.costTitle': '费用怎么算',
-      'method.costBody': '按模型名精确匹配 DeepSeek 官方牌价表（人民币 / 百万 tokens），牌价从官方文档「模型 & 价格」抓取并缓存 6 小时；点击「刷新」会强制重新抓取。再按事件发生时的北京时间时段逐次估算：工作日 9–12、14–18 点为高峰，其余时间、周末与法定节假日为空闲。分叉会话从父会话继承的历史前缀不计费，但保留其标题与模型上下文，避免重复计费。这不是实际账单：通过 opencode-go 等渠道、订阅或折扣运行时，实际扣费可能不同。未匹配到官方牌价的模型不套用其他模型价格，而是标记为未定价且不计入费用；缓存写入按未命中输入价估算。',
+      'method.costBody': '优先按模型名精确匹配 DeepSeek 官方牌价表（人民币 / 百万 tokens，抓取并缓存 6 小时），再按事件发生时的北京时间时段逐次估算：工作日 9–12、14–18 点为高峰，其余时间、周末与法定节假日为空闲。官方表未匹配的模型按「提供方 + 模型名」匹配 models.dev 公共目录（美元 / 百万 tokens，支持按上下文阶梯价），再按 1 USD = {rate} CNY 折算成人民币估算（可用环境变量 DSH_USAGE_USD_CNY 覆盖）。阶梯阈值按单次样本的未缓存输入 + 缓存读取 + 缓存写入 Token 合计判断，严格大于阈值时启用。官方与目录均未匹配的模型标记为未定价且不计入费用，不套用其他模型价格。分叉会话从父会话继承的历史前缀不计费，但保留标题与模型上下文。这不是实际账单：通过 opencode-go 等渠道、订阅、折扣或不同缓存计费口径运行时，实际扣费可能不同。',
       'method.limitTitle': '已知限制',
-      'method.limitBody': '只统计当前 Host 观察到的会话日志：已删除的会话不参与，其他机器或其他 DSH_HOME 的会话不在范围内。2026 年法定节假日已内置；之后年份仅按周一至周五规则计算。官方牌价每 6 小时过期并重抓；过期且抓取失败时沿用上次成功缓存并标记过期，首次无缓存且抓取失败时费用显示为 —。历史费用按当前牌价重算，不代表历史实际扣款。时间戳晚于当前时间的用量样本暂不计入，待时间到达后自然出现。',
-      'method.priceTitle': '官方牌价（CNY / 百万 tokens；空闲 / 高峰）',
+      'method.limitBody': '只统计当前 Host 观察到的会话日志：已删除的会话不参与，其他机器或其他 DSH_HOME 的会话不在范围内。2026 年法定节假日已内置；之后年份仅按周一至周五规则计算。DeepSeek 官方牌价每 6 小时过期并重抓，models.dev 目录每 24 小时重抓；过期或刷新失败时沿用上次成功缓存并标记过期，首次无缓存且抓取失败时对应模型显示为未定价（费用显示 — 或 ≥）。models.dev 价格是第三方公共目录的美元标价，汇率、渠道折扣或计费方式变化都会造成偏差。历史费用按当前牌价重算，不代表历史实际扣款。时间戳晚于当前时间的用量样本暂不计入，待时间到达后自然出现。',
+      'method.priceTitle': 'DeepSeek 官方牌价（CNY / 百万 tokens；空闲 / 高峰）',
+      'method.catalogTitle': '其他模型目录（models.dev）',
+      'method.catalogSummary': '非 DeepSeek 模型按“提供方 + 模型名”匹配 models.dev 公共目录（当前 {models} 个已定价模型，{providers} 个提供方）；目录以美元 / 百万 tokens 标价，并按 1 USD = {rate} CNY 折算为人民币估算。',
+      'method.catalogFresh': '目录抓取于 {time}（北京时间），缓存至 {expires}；来源：{url}。',
+      'method.catalogStale': '目录缓存已过期且刷新失败，沿用 {time} 抓取的目录价。',
+      'method.catalogRefreshError': '目录最近一次刷新失败，继续使用 {time} 抓取的目录价。',
+      'method.catalogUnavailable': '目录尚不可用；非 DeepSeek 模型暂按未定价处理，可点「刷新」重试。',
       'method.model': '模型',
       'method.version': '版本',
       'method.hit': '缓存命中',
       'method.miss': '缓存未命中',
       'method.output': '输出',
       'method.checked': '抓取于 {time}（北京时间）· 缓存至 {expires} · 有效期 6 小时；来源：DeepSeek API 文档「模型 & 价格」。',
-      'method.unavailable': '当前没有可用的官方牌价；费用显示为 —，Token 统计不受影响。',
+      'method.unavailable': '当前没有可用的 DeepSeek 官方牌价；依赖它的模型费用显示为 — 或 ≥，Token 统计不受影响；其他模型仍按目录价估算。',
       'method.refreshError': '上次牌价刷新失败，继续使用 {time} 抓取的缓存价。',
       'method.stale': '牌价缓存已过期且刷新失败，沿用 {time} 抓取的牌价。',
-      'method.footer': '除抓取 DeepSeek 官方牌价外，用量计算都在本机完成；不发送遥测。',
-      'pricing.unpriced': '有 {n} 次调用（{tokens} tok）未匹配到官方牌价，费用仅合计已定价部分。',
+      'method.footer': '除抓取 DeepSeek 官方牌价与 models.dev 模型目录外，用量计算都在本机完成；不发送遥测。',
+      'pricing.unpriced': '有 {n} 次调用（{tokens} tok）未匹配到可用牌价，费用仅合计已定价部分。',
       'pricing.stale': '官方牌价刷新失败，沿用 {time} 抓取的缓存价（已过期）；费用可能不是最新。',
       'pricing.refreshFailed': '官方牌价刷新失败，继续使用 {time} 抓取的缓存价。',
-      'pricing.unavailable': '尚未取得官方牌价，费用暂不可用；Token 统计不受影响。',
+      'pricing.unavailable': 'DeepSeek 官方牌价暂不可用；依赖它的模型费用无法计算，其他模型仍按模型目录价估算，Token 统计不受影响。',
       'sidebar.trigger': '自定义角标',
       'sidebar.triggerAria': '{label}：{state}',
       'sidebar.heading': '侧边栏角标',
@@ -237,13 +243,13 @@ window.__ModuleLoader__.load({
       'sidebar.rangeLine': '范围：{range}（{start} → {end}，北京时间）',
       'sidebar.tokensValue': 'Token 用量：{compact}（精确 {exact} tokens）',
       'sidebar.costValue': '估算费用：{value}',
-      'sidebar.estimate': '按 DeepSeek 官方牌价估算，不是实际账单',
+      'sidebar.estimate': '按公开牌价与模型目录价估算，不是实际账单',
       'sidebar.incomplete': '有 {n} 个会话未能读取，角标数值可能偏小。',
-      'sidebar.unpricedAll': '所选范围的调用均未匹配到官方牌价，费用暂不可用。',
-      'sidebar.unpricedPartial': '其中 {n} 次调用未匹配到官方牌价，费用仅合计已定价部分。',
+      'sidebar.unpricedAll': '所选范围的调用均未匹配到可用牌价，费用暂不可用。',
+      'sidebar.unpricedPartial': '其中 {n} 次调用未匹配到可用牌价，费用仅合计已定价部分。',
       'sidebar.pricingStale': '官方牌价缓存已过期且刷新失败，费用按上次抓取的牌价估算。',
       'sidebar.pricingRefreshFailed': '官方牌价刷新失败，费用按当前缓存牌价估算。',
-      'sidebar.pricingUnavailable': '尚未取得官方牌价，费用暂不可用。',
+      'sidebar.pricingUnavailable': 'DeepSeek 官方牌价暂不可用，相关模型费用无法计算。',
       'sidebar.stale': '刷新失败，显示的是上次读取的角标；数据可能已过期。',
     }
 
@@ -274,7 +280,7 @@ window.__ModuleLoader__.load({
       emptyTitle: 'No usage in this period',
       emptyBody: 'Try another time range, or start a conversation with DSH first.',
       estimateTag: 'Estimate',
-      estimateNote: "Estimated retroactively from DeepSeek's public list prices — not an actual bill",
+      estimateNote: 'Estimated retroactively from public list prices and the model catalog — not an actual bill',
       'cost.label': 'Estimated total cost',
       'cost.avgDay': '{value} per active day ({n} active days)',
       'cost.avgSession': '{value} per session',
@@ -417,36 +423,42 @@ window.__ModuleLoader__.load({
       'detail.lastUsage': 'Last usage',
       'detail.id': 'Session ID',
       'detail.inherited': 'Inherited parent usage was excluded from billing; the inherited title and model context were kept',
-      'detail.unpriced': '{n} call(s) had no matching official rate and are excluded from cost.',
+      'detail.unpriced': '{n} call(s) had no matching available rate and are excluded from cost.',
       'detail.cacheHit': '{pct} cache hit rate',
       'detail.activeDays': '{n} active days',
       'detail.open': 'Open session',
       'detail.openHint': 'Leave the ledger and open this conversation',
       'detail.total': 'Total',
-      'method.summary': 'Method, official rates, and known limits',
+      'method.summary': 'Method, pricing, model catalog, and known limits',
       'method.sourceTitle': 'Where the data comes from',
       'method.sourceBody': 'Reads only local session logs (main sessions, subagents, and other origins). The Host scans once at startup or plugin load; sessions in this process append through durable events. “Refresh” re-reads every session’s live-preferred snapshot and replays realtime events that arrived during the scan, so it also reconciles other-process changes, closed sessions, and deletions.',
       'method.tokenTitle': 'How tokens are counted',
       'method.tokenBody': 'Matches the shipped tokenUsage projection: the final reported usage of assistant/message wins; samples for the same (turn, step) replace one another, while a retry after llm/retry-started is counted separately. Uncached input, cache read, cache write, and output are disjoint buckets; reasoningTokens sit inside output and are not counted twice. A repeated settlement with the same four buckets keeps the first timestamp, route and cost; samples without a valid timestamp are not counted.',
       'method.costTitle': 'How cost is estimated',
-      'method.costBody': 'Each sample is matched by exact model name to the official DeepSeek rate table (CNY per million tokens), fetched from the official Models & pricing page and cached for 6 hours; “Refresh” forces a fresh fetch. It is then priced for its Beijing-time window: weekdays 09:00–12:00 and 14:00–18:00 are peak; all other hours, weekends, and statutory holidays are off-peak. A forked session’s inherited parent prefix is not billed again, while its inherited title and model context are kept. This is not an actual bill: third-party routes such as opencode-go, subscriptions, or discounts bill differently. Models without a matching official entry are marked unpriced instead of borrowing another model’s rates, and cache writes use the cache-miss input price.',
+      'method.costBody': 'Samples are first matched by exact model name to the official DeepSeek rate table (CNY per million tokens, fetched and cached for 6 hours) and priced for their Beijing-time window: weekdays 09:00–12:00 and 14:00–18:00 are peak; all other hours, weekends, and statutory holidays are off-peak. Models without an official DeepSeek match are looked up by “provider + model” in the public models.dev catalog (USD per million tokens, including context-tier pricing) and converted at 1 USD = {rate} CNY for an RMB estimate (override with the DSH_USAGE_USD_CNY environment variable). A context tier applies when the sample’s uncached input + cache read + cache write tokens strictly exceed its threshold. Models absent from both sources are marked unpriced and excluded from cost instead of borrowing another model’s rates. A forked session’s inherited parent prefix is not billed again, while its inherited title and model context are kept. This is not an actual bill: third-party routes such as opencode-go, subscriptions, discounts, or different cache billing rules may charge differently.',
       'method.limitTitle': 'Known limits',
-      'method.limitBody': 'Only logs observable by this Host are counted: deleted sessions do not participate, and other machines or DSH_HOME locations are out of scope. Statutory holidays for 2026 are built in; later years follow the Monday–Friday rule only. Official rates expire and are re-fetched every 6 hours; if expiry and refresh both fail, the last successful cache is kept and marked stale. With no cache and a failed fetch, cost shows —. Historical usage is repriced at current rates, not at what was actually charged in the past. Usage samples timestamped after the current time are excluded until that time arrives.',
-      'method.priceTitle': 'Official rates (CNY / 1M tokens; off-peak / peak)',
+      'method.limitBody': 'Only logs observable by this Host are counted: deleted sessions do not participate, and other machines or DSH_HOME locations are out of scope. Statutory holidays for 2026 are built in; later years follow the Monday–Friday rule only. DeepSeek official rates expire and are re-fetched every 6 hours; the models.dev catalog is refreshed every 24 hours. On expiry or failed refresh the last successful cache is kept and marked stale; with no cache and a failed fetch the affected models are unpriced (cost shows — or ≥). models.dev prices are third-party public USD list prices: exchange-rate, channel-discount, or billing-rule differences can cause drift. Historical usage is repriced at current rates, not at what was actually charged in the past. Usage samples timestamped after the current time are excluded until that time arrives.',
+      'method.priceTitle': 'DeepSeek official rates (CNY / 1M tokens; off-peak / peak)',
+      'method.catalogTitle': 'Other model catalog (models.dev)',
+      'method.catalogSummary': 'Non-DeepSeek models are matched by “provider + model” in the public models.dev catalog ({models} priced models across {providers} providers); catalog prices are USD per million tokens and converted at 1 USD = {rate} CNY for an RMB estimate.',
+      'method.catalogFresh': 'Catalog fetched {time} (Beijing), cached until {expires}; source: {url}.',
+      'method.catalogStale': 'The catalog cache expired and refresh failed; using catalog prices fetched {time}.',
+      'method.catalogRefreshError': 'The last catalog refresh failed; still using catalog prices fetched {time}.',
+      'method.catalogUnavailable': 'The catalog is not available yet; non-DeepSeek models are treated as unpriced until the next successful refresh.',
       'method.model': 'Model',
       'method.version': 'Version',
       'method.hit': 'Cache hit',
       'method.miss': 'Cache miss',
       'method.output': 'Output',
       'method.checked': 'Fetched {time} (Beijing) · cached until {expires} · 6-hour TTL; source: DeepSeek API Docs, Models & pricing.',
-      'method.unavailable': 'No official rates are available right now; cost shows — and token counts are unaffected.',
+      'method.unavailable': 'No official DeepSeek rates are available right now; models that depend on them show — or ≥ for cost, token counts are unaffected, and other models still use catalog prices.',
       'method.refreshError': 'The last rate refresh failed; still using rates fetched {time}.',
       'method.stale': 'The rate cache expired and refresh failed; using rates fetched {time}.',
-      'method.footer': 'Apart from fetching DeepSeek’s official rates, everything is computed locally; no telemetry is sent.',
-      'pricing.unpriced': '{n} call(s) ({tokens} tok) have no matching official rate; cost includes priced calls only.',
+      'method.footer': 'Apart from fetching DeepSeek’s official rates and the models.dev catalog, everything is computed locally; no telemetry is sent.',
+      'pricing.unpriced': '{n} call(s) ({tokens} tok) have no matching available rate; cost includes priced calls only.',
       'pricing.stale': 'Official rate refresh failed; using expired cached rates fetched {time}. Cost may be out of date.',
       'pricing.refreshFailed': 'Official rate refresh failed; still using cached rates fetched {time}.',
-      'pricing.unavailable': 'Official rates are not available yet, so cost is unavailable; token counts are unaffected.',
+      'pricing.unavailable': 'DeepSeek official rates are unavailable, so cost cannot be estimated for models that depend on them; other models still use catalog prices, and token counts are unaffected.',
       'sidebar.trigger': 'Customize badge',
       'sidebar.triggerAria': '{label}: {state}',
       'sidebar.heading': 'Sidebar badge',
@@ -471,13 +483,13 @@ window.__ModuleLoader__.load({
       'sidebar.rangeLine': 'Period: {range} ({start} → {end}, Beijing time)',
       'sidebar.tokensValue': 'Token usage: {compact} ({exact} exact tokens)',
       'sidebar.costValue': 'Estimated cost: {value}',
-      'sidebar.estimate': 'Estimated from DeepSeek official list prices; not an actual bill',
+      'sidebar.estimate': 'Estimated from public list prices and catalog rates; not an actual bill',
       'sidebar.incomplete': '{n} session(s) could not be read; the badge value may be low.',
-      'sidebar.unpricedAll': 'No call in this period has a matching official rate, so cost is unavailable.',
-      'sidebar.unpricedPartial': '{n} call(s) have no matching official rate; cost covers priced calls only.',
+      'sidebar.unpricedAll': 'No call in this period has a matching available rate, so cost is unavailable.',
+      'sidebar.unpricedPartial': '{n} call(s) have no matching available rate; cost covers priced calls only.',
       'sidebar.pricingStale': 'The official rate cache expired and refresh failed; cost uses the last fetched rates.',
       'sidebar.pricingRefreshFailed': 'Official rate refresh failed; cost uses the cached rates.',
-      'sidebar.pricingUnavailable': 'No official rates are available yet, so cost is unavailable.',
+      'sidebar.pricingUnavailable': 'DeepSeek official rates are unavailable, so cost cannot be estimated for models that depend on them.',
       'sidebar.stale': 'Refresh failed; showing the last badge reading. Data may be stale.',
     }
 
@@ -1375,6 +1387,7 @@ window.__ModuleLoader__.load({
       const requests = summary ? summary.requests : 0
       const unpricedRequests = summary ? summary.unpricedRequests : 0
       const pricingUnavailable = prefs.metric === 'cost' && Boolean(pricing && pricing.status === 'unavailable')
+        && requests > 0 && unpricedRequests >= requests
       const allUnpriced = prefs.metric === 'cost' && requests > 0 && unpricedRequests >= requests
       const someUnpriced = prefs.metric === 'cost' && unpricedRequests > 0 && !allUnpriced
 
@@ -2635,6 +2648,8 @@ window.__ModuleLoader__.load({
       const pricing = snap && snap.pricing ? snap.pricing : null
       if (!pricing) return null
       const models = Array.isArray(pricing.models) ? pricing.models : []
+      const catalog = pricing.catalog && typeof pricing.catalog === 'object' ? pricing.catalog : null
+      const catalogRate = catalog && Number.isFinite(catalog.usdCnyRate) && catalog.usdCnyRate > 0 ? catalog.usdCnyRate : 7.2
       const statusNote = pricing.status === 'unavailable'
         ? t('method.unavailable')
         : pricing.status === 'stale'
@@ -2642,6 +2657,15 @@ window.__ModuleLoader__.load({
           : pricing.refreshError
             ? t('method.refreshError', { time: formatDateTime(pricing.fetchedAt) })
             : null
+      let catalogNote = ''
+      if (catalog) {
+        if (catalog.status === 'unavailable') catalogNote = t('method.catalogUnavailable')
+        else if (catalog.status === 'stale') catalogNote = t('method.catalogStale', { time: formatDateTime(catalog.fetchedAt) })
+        else if (catalog.refreshError) catalogNote = t('method.catalogRefreshError', { time: formatDateTime(catalog.fetchedAt) })
+        else catalogNote = t('method.catalogFresh', {
+          time: formatDateTime(catalog.fetchedAt), expires: formatDateTime(catalog.expiresAt), url: catalog.sourceUrl || 'models.dev',
+        })
+      }
       return h('details', { className: 'luc-card luc-method' },
         h('summary', { className: 'luc-method-summary' },
           h('span', { className: 'luc-method-summary-text' }, h('span', { className: 'luc-method-chev', 'aria-hidden': true }, '›'), t('method.summary')),
@@ -2650,7 +2674,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'luc-method-grid' },
             h('section', null, h('h3', { className: 'luc-method-h' }, t('method.sourceTitle')), h('p', { className: 'luc-method-p' }, t('method.sourceBody'))),
             h('section', null, h('h3', { className: 'luc-method-h' }, t('method.tokenTitle')), h('p', { className: 'luc-method-p' }, t('method.tokenBody'))),
-            h('section', null, h('h3', { className: 'luc-method-h' }, t('method.costTitle')), h('p', { className: 'luc-method-p' }, t('method.costBody'))),
+            h('section', null, h('h3', { className: 'luc-method-h' }, t('method.costTitle')), h('p', { className: 'luc-method-p' }, t('method.costBody', { rate: String(catalogRate) }))),
             h('section', null, h('h3', { className: 'luc-method-h' }, t('method.limitTitle')), h('p', { className: 'luc-method-p' }, t('method.limitBody')))),
           h('div', { className: 'luc-price-wrap' },
             h('h3', { className: 'luc-method-h' }, t('method.priceTitle')),
@@ -2673,6 +2697,14 @@ window.__ModuleLoader__.load({
                     h('td', null, cell(rate.miss)),
                     h('td', null, cell(rate.out)))
                 })))
+              : null,
+            catalog
+              ? h('div', { className: 'luc-method-catalog', 'data-luc-catalog': catalog.status || '' },
+                h('h3', { className: 'luc-method-h' }, t('method.catalogTitle')),
+                h('p', { className: 'luc-method-p' }, t('method.catalogSummary', {
+                  models: String(catalog.pricedModels || 0), providers: String(catalog.providerCount || 0), rate: String(catalogRate),
+                })),
+                h('p', { className: 'luc-method-p luc-pricing-status' }, catalogNote))
               : null),
           h('div', { className: 'luc-method-foot' },
             pricing.fetchedAt && pricing.expiresAt
@@ -3176,6 +3208,7 @@ html[data-platform='darwin'] .luc-header { padding-top: calc(28px + var(--dsh-fr
 .luc-price-table { width: 100%; max-width: 640px; margin-top: 8px; border-collapse: collapse; font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; }
 .luc-price-table th, .luc-price-table td { padding: 6px 12px 6px 0; border-bottom: 1px solid var(--dsw-alias-border-l1); text-align: left; white-space: nowrap; }
 .luc-price-table th { color: var(--luc-text-tertiary); font-size: 11px; font-weight: 500; }
+.luc-method-catalog { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--dsw-alias-border-l1); }
 .luc-price-table tbody th { color: var(--dsw-alias-label-primary); font-weight: 600; }
 .luc-price-table tbody th { white-space: normal; }
 .luc-price-version { color: var(--luc-text-tertiary); font-size: 10px; line-height: 14px; font-weight: 400; }

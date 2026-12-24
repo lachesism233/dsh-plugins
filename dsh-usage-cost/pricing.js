@@ -10,6 +10,14 @@ export const PRICE_TTL_MS = 6 * 60 * 60 * 1000
 export const PRICE_RETRY_MS = 2 * 60 * 1000
 export const PRICE_FETCH_TIMEOUT_MS = 8000
 export const PRICE_MAX_BYTES = 512 * 1024
+export const MODEL_CATALOG_URL = 'https://models.dev/api.json'
+export const MODEL_CATALOG_SOURCE_NAME = 'models.dev'
+export const MODEL_CATALOG_SCHEMA_VERSION = 1
+export const MODEL_CATALOG_TTL_MS = 24 * 60 * 60 * 1000
+export const MODEL_CATALOG_RETRY_MS = 5 * 60 * 1000
+export const MODEL_CATALOG_FETCH_TIMEOUT_MS = 20000
+export const MODEL_CATALOG_MAX_BYTES = 20 * 1024 * 1024
+export const DEFAULT_USD_CNY_RATE = 7.2
 
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]*-[a-z0-9._-]+$/i
@@ -35,6 +43,291 @@ export function resolveModelPrice(book, model) {
     if (Array.isArray(entry.aliases) && entry.aliases.includes(wanted)) return entry
   }
   return null
+}
+
+function nonNegativeNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+export function normalizeProviderName(value) {
+  return String(value ?? '').trim().toLowerCase().replace(/[\s_]+/g, '-')
+}
+
+function normalizeCatalogCost(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const input = nonNegativeNumber(raw.input)
+  const output = nonNegativeNumber(raw.output)
+  if (input === undefined || output === undefined) return null
+  const cacheRead = nonNegativeNumber(raw.cache_read ?? raw.cacheRead) ?? 0
+  const cacheWrite = nonNegativeNumber(raw.cache_write ?? raw.cacheWrite) ?? 0
+  const tiers = []
+  if (Array.isArray(raw.tiers)) {
+    for (const tier of raw.tiers) {
+      if (!tier || typeof tier !== 'object') continue
+      const above = nonNegativeNumber(tier.inputTokensAbove ?? tier.above ?? tier.tier?.size)
+      const tierInput = nonNegativeNumber(tier.input)
+      const tierOutput = nonNegativeNumber(tier.output)
+      if (above === undefined || tierInput === undefined || tierOutput === undefined) continue
+      tiers.push({
+        inputTokensAbove: above,
+        input: tierInput,
+        output: tierOutput,
+        cacheRead: nonNegativeNumber(tier.cache_read ?? tier.cacheRead) ?? cacheRead,
+        cacheWrite: nonNegativeNumber(tier.cache_write ?? tier.cacheWrite) ?? cacheWrite,
+      })
+    }
+  }
+  tiers.sort((a, b) => a.inputTokensAbove - b.inputTokensAbove)
+  return { input, output, cacheRead, cacheWrite, tiers }
+}
+
+export function resolveUsdCnyRate(env = process.env) {
+  const raw = env && env.DSH_USAGE_USD_CNY
+  const value = Number(raw)
+  return raw !== undefined && raw !== null && String(raw).trim() !== ''
+    && Number.isFinite(value) && value > 0 && value <= 100
+    ? value
+    : DEFAULT_USD_CNY_RATE
+}
+
+export function parseModelsDevCatalog(value, options = {}) {
+  let data = value
+  if (typeof value === 'string') {
+    try { data = JSON.parse(value) } catch { throw new Error('invalid models.dev catalog JSON') }
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('models.dev catalog must be an object')
+  const fetchedAt = Number.isFinite(options.fetchedAt) ? options.fetchedAt : Date.now()
+  const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : MODEL_CATALOG_TTL_MS
+  const root = data.providers && typeof data.providers === 'object' && !Array.isArray(data.providers) ? data.providers : data
+  const providers = {}
+  let modelCount = 0
+  let pricedModels = 0
+  for (const [providerId, provider] of Object.entries(root)) {
+    if (!provider || typeof provider !== 'object' || !provider.models || typeof provider.models !== 'object') continue
+    const providerKey = normalizeProviderName(providerId)
+    if (!providerKey) continue
+    const bucket = {}
+    for (const [rawId, model] of Object.entries(provider.models)) {
+      if (!model || typeof model !== 'object') continue
+      modelCount += 1
+      const cost = normalizeCatalogCost(model.cost)
+      if (!cost) continue
+      pricedModels += 1
+      const id = typeof model.id === 'string' && model.id ? model.id : rawId
+      const entry = { id, name: typeof model.name === 'string' ? model.name : '', cost }
+      const lower = rawId.toLowerCase()
+      bucket[lower] = entry
+      const normalized = normalizeModelName(rawId)
+      if (normalized && !bucket[normalized]) bucket[normalized] = entry
+      if (id.toLowerCase() !== lower) {
+        const idLower = id.toLowerCase()
+        if (!bucket[idLower]) bucket[idLower] = entry
+      }
+    }
+    if (Object.keys(bucket).length > 0) providers[providerKey] = bucket
+  }
+  return {
+    schemaVersion: MODEL_CATALOG_SCHEMA_VERSION,
+    source: MODEL_CATALOG_SOURCE_NAME,
+    sourceUrl: MODEL_CATALOG_URL,
+    fetchedAt,
+    expiresAt: fetchedAt + ttlMs,
+    checkedAt: beijingDate(fetchedAt),
+    providerCount: Object.keys(providers).length,
+    modelCount,
+    pricedModels,
+    providers,
+  }
+}
+
+function normalizeCachedCatalog(raw) {
+  if (!raw || typeof raw !== 'object' || raw.schemaVersion !== MODEL_CATALOG_SCHEMA_VERSION) return null
+  if (!Number.isFinite(raw.fetchedAt) || !Number.isFinite(raw.expiresAt) || raw.expiresAt <= raw.fetchedAt) return null
+  if (!raw.providers || typeof raw.providers !== 'object' || Array.isArray(raw.providers)) return null
+  const providers = {}
+  for (const [providerKey, bucket] of Object.entries(raw.providers)) {
+    if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) continue
+    const out = {}
+    for (const [key, entry] of Object.entries(bucket)) {
+      if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || !entry.id) continue
+      const cost = normalizeCatalogCost(entry.cost)
+      if (!cost) continue
+      out[String(key).toLowerCase()] = { id: entry.id, name: typeof entry.name === 'string' ? entry.name : '', cost }
+    }
+    if (Object.keys(out).length > 0) providers[normalizeProviderName(providerKey)] = out
+  }
+  if (Object.keys(providers).length === 0) return null
+  return {
+    schemaVersion: MODEL_CATALOG_SCHEMA_VERSION,
+    source: MODEL_CATALOG_SOURCE_NAME,
+    sourceUrl: MODEL_CATALOG_URL,
+    fetchedAt: raw.fetchedAt,
+    expiresAt: raw.expiresAt,
+    checkedAt: beijingDate(raw.fetchedAt),
+    providerCount: Number.isSafeInteger(raw.providerCount) ? raw.providerCount : Object.keys(providers).length,
+    modelCount: Number.isSafeInteger(raw.modelCount) ? raw.modelCount : 0,
+    pricedModels: Number.isSafeInteger(raw.pricedModels) ? raw.pricedModels : 0,
+    providers,
+  }
+}
+
+export function resolveCatalogPrice(book, provider, model) {
+  const catalog = book && book.catalog ? book.catalog : book
+  if (!catalog || !catalog.providers) return null
+  const bucket = catalog.providers[normalizeProviderName(provider)]
+  if (!bucket) return null
+  const raw = String(model ?? '').trim()
+  if (!raw) return null
+  return bucket[raw.toLowerCase()] || bucket[normalizeModelName(raw)] || null
+}
+
+export function defaultModelCatalogCachePath(env = process.env) {
+  const home = env && env.DSH_HOME ? env.DSH_HOME : path.join(os.homedir(), '.dsh')
+  return path.join(home, 'cache', 'dsh-usage-cost', 'models-dev-pricing.json')
+}
+
+export function catalogView(state, now = Date.now(), options = {}) {
+  const catalog = state && state.catalog ? state.catalog : null
+  const status = state && state.status
+    ? state.status
+    : (!catalog ? 'unavailable' : now < catalog.expiresAt ? 'fresh' : 'stale')
+  const usdCnyRate = Number.isFinite(options.usdCnyRate) && options.usdCnyRate > 0 ? options.usdCnyRate : DEFAULT_USD_CNY_RATE
+  return {
+    currency: 'USD',
+    usdCnyRate,
+    status,
+    source: MODEL_CATALOG_SOURCE_NAME,
+    sourceUrl: MODEL_CATALOG_URL,
+    fetchedAt: catalog ? catalog.fetchedAt : null,
+    expiresAt: catalog ? catalog.expiresAt : null,
+    checkedAt: catalog ? catalog.checkedAt : null,
+    ttlMs: catalog ? catalog.expiresAt - catalog.fetchedAt : (state && state.ttlMs) || MODEL_CATALOG_TTL_MS,
+    refreshError: Boolean(state && state.error),
+    errorAt: state && state.errorAt ? state.errorAt : null,
+    providerCount: catalog ? catalog.providerCount || 0 : 0,
+    modelCount: catalog ? catalog.modelCount || 0 : 0,
+    pricedModels: catalog ? catalog.pricedModels || 0 : 0,
+  }
+}
+
+export function createModelCatalogService(options = {}) {
+  const fetchImpl = options.fetchImpl === undefined ? globalThis.fetch : options.fetchImpl
+  const now = typeof options.now === 'function' ? options.now : Date.now
+  const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : MODEL_CATALOG_TTL_MS
+  const retryMs = Number.isFinite(options.retryMs) && options.retryMs >= 0 ? options.retryMs : MODEL_CATALOG_RETRY_MS
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : MODEL_CATALOG_FETCH_TIMEOUT_MS
+  const maxBytes = Number.isFinite(options.maxBytes) && options.maxBytes > 0 ? options.maxBytes : MODEL_CATALOG_MAX_BYTES
+  const cachePath = options.cachePath === undefined ? defaultModelCatalogCachePath() : options.cachePath
+  const logger = options.logger || console
+
+  let catalog = null
+  let loaded = false
+  let loadPromise = null
+  let inflight = null
+  let controller = null
+  let error = null
+  let errorAt = null
+  let nextAttemptAt = 0
+  let disposed = false
+
+  function state() {
+    const at = now()
+    const status = !catalog ? 'unavailable' : at < catalog.expiresAt ? 'fresh' : 'stale'
+    return { catalog, status, error, errorAt, ttlMs, fetching: Boolean(inflight) }
+  }
+
+  async function loadCache() {
+    if (!cachePath) return
+    try {
+      const text = await fs.readFile(cachePath, 'utf8')
+      const cached = normalizeCachedCatalog(JSON.parse(text))
+      if (cached) catalog = cached
+    } catch {}
+  }
+
+  async function ensureLoaded() {
+    if (loaded) return
+    if (!loadPromise) loadPromise = loadCache().finally(() => { loaded = true })
+    await loadPromise
+  }
+
+  async function saveCache(value) {
+    if (!cachePath) return
+    await fs.mkdir(path.dirname(cachePath), { recursive: true })
+    const temp = cachePath + '.tmp-' + process.pid
+    try {
+      await fs.writeFile(temp, JSON.stringify(value), 'utf8')
+      await fs.rename(temp, cachePath)
+    } catch (err) {
+      try { await fs.unlink(temp) } catch {}
+      throw err
+    }
+  }
+
+  async function fetchCatalog() {
+    if (typeof fetchImpl !== 'function') throw new Error('fetch unavailable')
+    const localController = typeof AbortController === 'function' ? new AbortController() : null
+    controller = localController
+    const timer = localController ? setTimeout(() => localController.abort(), timeoutMs) : null
+    try {
+      const response = await fetchImpl(MODEL_CATALOG_URL, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: { Accept: 'application/json', 'User-Agent': 'dsh-usage-cost/0.11.0' },
+        signal: localController ? localController.signal : undefined,
+      })
+      if (!response || !response.ok) throw new Error('HTTP ' + (response ? response.status : 'error'))
+      const declared = Number(response.headers && typeof response.headers.get === 'function' ? response.headers.get('content-length') : NaN)
+      if (Number.isFinite(declared) && declared > maxBytes) throw new Error('models.dev response too large')
+      const text = await response.text()
+      if (typeof text !== 'string' || !text) throw new Error('empty models.dev response')
+      if (text.length > maxBytes) throw new Error('models.dev response too large')
+      return parseModelsDevCatalog(text, { fetchedAt: now(), ttlMs })
+    } finally {
+      if (timer) clearTimeout(timer)
+      controller = null
+    }
+  }
+
+  async function ensureFresh(optionsArg = {}) {
+    await ensureLoaded()
+    if (disposed) return state()
+    const at = now()
+    const force = optionsArg.force === true
+    if (!force) {
+      if (catalog && at < catalog.expiresAt) return state()
+      if (at < nextAttemptAt) return state()
+    }
+    if (inflight) return inflight
+    inflight = (async () => {
+      try {
+        const fetched = await fetchCatalog()
+        catalog = fetched
+        error = null
+        errorAt = null
+        nextAttemptAt = 0
+        try {
+          await saveCache(fetched)
+        } catch (err) {
+          logger.warn?.('[local-usage-cost] model catalog cache write failed: ' + (err && err.message ? err.message : String(err)))
+        }
+      } catch (err) {
+        error = err && err.message ? err.message : String(err)
+        errorAt = now()
+        nextAttemptAt = errorAt + retryMs
+        logger.warn?.('[local-usage-cost] model catalog refresh failed: ' + error)
+      }
+      return state()
+    })().finally(() => { inflight = null })
+    return inflight
+  }
+
+  function dispose() {
+    disposed = true
+    try { controller?.abort() } catch {}
+  }
+
+  return { ensureFresh, getState: state, dispose }
 }
 
 function beijingDate(ms) {

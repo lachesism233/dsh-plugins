@@ -3,7 +3,7 @@
 import fs from 'node:fs'
 import { apply, inject, SNAPSHOT_ROUTE } from '../index.js'
 import { costNanoFor } from '../ledger.js'
-import { createPricingService, parseDeepSeekPricingMarkdown } from '../pricing.js'
+import { createPricingService, parseDeepSeekPricingMarkdown, parseModelsDevCatalog } from '../pricing.js'
 
 let failures = 0
 let checks = 0
@@ -46,6 +46,41 @@ function makePricing(initial = {}) {
     setFailing(value) { failing = Boolean(value) },
     setPayload(value) { payload = value },
   }
+}
+
+function makeCatalog(initial = {}) {
+  let catalog = initial.catalog || null
+  let calls = 0
+  let failing = Boolean(initial.failing)
+  let error = null
+  const service = {
+    async ensureFresh() {
+      calls += 1
+      if (failing) {
+        error = 'simulated catalog network failure'
+        throw new Error(error)
+      }
+      error = null
+      return service.getState()
+    },
+    getState() {
+      return {
+        catalog, status: catalog ? 'fresh' : 'unavailable', error,
+        errorAt: error ? now : null, ttlMs: 24 * 60 * 60 * 1000, fetching: false,
+      }
+    },
+    dispose() {},
+  }
+  return {
+    catalog: service,
+    calls: () => calls,
+    setCatalog(value) { catalog = value },
+    setFailing(value) { failing = Boolean(value) },
+  }
+}
+
+function applyHost(c, pricing = makePricing().pricing, catalog = makeCatalog().catalog) {
+  apply(c.ctx, { pricing, catalog, usdCnyRate: 7.2 })
 }
 
 function makeContext(entries) {
@@ -137,7 +172,7 @@ const baseEntries = () => [
   const c = makeContext(baseEntries())
   const price = makePricing()
   check('inject declares webServer + sessionQuery', Array.isArray(inject) && inject.includes('webServer') && inject.includes('sessionQuery'))
-  apply(c.ctx, { pricing: price.pricing })
+  applyHost(c, price.pricing)
   await Promise.resolve()
   check('route and pricing disposal effects registered', c.state.effects === 2)
   check('exact snapshot route registered', c.state.route && c.state.route.path === SNAPSHOT_ROUTE && c.state.route.kind === 'exact')
@@ -269,7 +304,7 @@ eq('HEAD badge view empty body', badgeHead.body, '')
   const entries = baseEntries()
   const c = makeContext(entries)
   c.state.failReads.add('session-b')
-  apply(c.ctx, { pricing: makePricing().pricing })
+  applyHost(c)
   const snap = (await c.getJson('all')).json
   eq('partial failure still returns ok', snap.ok, true)
   eq('partial failure incomplete flag', snap.incomplete, true)
@@ -284,7 +319,7 @@ eq('HEAD badge view empty body', badgeHead.body, '')
 {
   const c = makeContext(baseEntries())
   c.state.listError = new Error('listing unavailable')
-  apply(c.ctx, { pricing: makePricing().pricing })
+  applyHost(c)
   const snap = (await c.getJson('all')).json
   eq('list failure returns ok + incomplete', snap.incomplete, true)
   eq('list failure no counted sessions', snap.stats.sessions, 0)
@@ -302,7 +337,7 @@ eq('HEAD badge view empty body', badgeHead.body, '')
   const entries = baseEntries()
   const c = makeContext(entries)
   c.state.failReads.add('session-a')
-  apply(c.ctx, { pricing: makePricing().pricing })
+  applyHost(c)
   const initial = (await c.getJson('all')).json
   eq('initial partial scan has warning', initial.incomplete, true)
   eq('unreadable session is absent from initial snapshot', initial.sessions.some((s) => s.id === 'session-a'), false)
@@ -324,7 +359,7 @@ eq('HEAD badge view empty body', badgeHead.body, '')
   let release
   const gate = new Promise((resolve) => { release = resolve })
   c.state.readGate = async (id) => { if (id === 'session-a') await gate }
-  apply(c.ctx, { pricing: makePricing().pricing })
+  applyHost(c)
   await Promise.resolve()
   await Promise.resolve()
   const liveEvent = msg(4, days(1) + 1000, 3, 1, 'opencode-go', flash, { inputTokens: 111111, outputTokens: 222222 })
@@ -350,7 +385,7 @@ eq('HEAD badge view empty body', badgeHead.body, '')
     inheritedEventCount: 3,
     events,
   }])
-  apply(c.ctx, { pricing: makePricing().pricing })
+  applyHost(c)
   const snap = (await c.getJson('all')).json
   const child = snap.sessions.find((s) => s.id === 'session-fork-meta')
   check('forked child exists', Boolean(child))
@@ -380,7 +415,7 @@ eq('first owned attempt is priced with inherited Pro rates', child.costNano, cos
       events: [msg(0, days(40), 1, 1, 'opencode-go', flash, { inputTokens: 7000, outputTokens: 700 })],
     },
   ])
-  apply(c.ctx, { pricing: makePricing().pricing })
+  applyHost(c)
   const today = (await c.getJson('today')).json
   eq('today range id', today.range.id, 'today')
   eq('today window is one Beijing date', today.range.startDate + '..' + today.range.endDate, day(0) + '..' + day(0))
@@ -427,7 +462,7 @@ eq('today range cost', today.stats.costNano, costNanoFor(flash, { input: 1000, r
       ],
     },
   ])
-  apply(c.ctx, { pricing: makePricing().pricing })
+  applyHost(c)
   const rolling = (await c.getJson('24h')).json
   eq('24h range id', rolling.range.id, '24h')
   eq('24h range duration is exactly 24h', rolling.range.endAt - rolling.range.startAt, 24 * 60 * 60 * 1000)
@@ -449,7 +484,7 @@ eq('today range cost', today.stats.costNano, costNanoFor(flash, { input: 1000, r
 {
   const c = makeContext(baseEntries())
   const price = makePricing()
-  apply(c.ctx, { pricing: price.pricing })
+  applyHost(c, price.pricing)
   const first = (await c.getJson('all')).json
   eq('initial snapshot fetches official prices once', price.fetchCalls(), 1)
   eq('first snapshot uses flash official column', first.models[0].pricingModel, 'deepseek-flash')
@@ -486,7 +521,7 @@ eq('today range cost', today.stats.costNano, costNanoFor(flash, { input: 1000, r
     events: [msg(0, days(1), 1, 1, 'anthropic', 'claude-opus-pro', { inputTokens: 1000, outputTokens: 500 })],
   })
   const c = makeContext(entries)
-  apply(c.ctx, { pricing: makePricing().pricing })
+  applyHost(c)
   const snap = (await c.getJson('all')).json
   const unknown = snap.sessions.find((s) => s.id === 'session-unknown-model')
   const unknownModel = snap.models.find((m) => m.model === 'claude-opus-pro')
@@ -500,6 +535,80 @@ eq('today range cost', today.stats.costNano, costNanoFor(flash, { input: 1000, r
   eq('snapshot unpriced token total', snap.stats.unpricedTokens, 1500)
   eq('priced cost excludes unknown model', snap.stats.costNano, snap.sessions.filter((s) => s.id !== 'session-unknown-model').reduce((sum, s) => sum + s.costNano, 0))
   check('priced models still carry official pricing ids', snap.models.some((m) => m.pricingModel === 'deepseek-flash'))
+}
+
+// Non-DeepSeek models are priced from the models.dev catalog (USD list price × USD/CNY rate).
+{
+  const catalogBook = parseModelsDevCatalog({
+    'opencode-go': {
+      models: {
+        'gpt-6-luna': {
+          id: 'gpt-6-luna', name: 'GPT-6 Luna',
+          cost: {
+            input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125,
+            tiers: [{ input: 0.2, output: 0.75, cache_read: 0.02, cache_write: 0.25, tier: { type: 'context', size: 272000 } }],
+          },
+        },
+        'claude-haiku-5-5': {
+          id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5',
+          cost: {
+            input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125,
+            tiers: [{ input: 0.5, output: 2.5, cache_read: 0.05, cache_write: 0.625, tier: { type: 'context', size: 100000 } }],
+          },
+        },
+      },
+    },
+  }, { fetchedAt: now - 1000 })
+  const cat = makeCatalog({ catalog: catalogBook })
+  const c = makeContext([
+    {
+      header: { id: 'session-opencode-go', createdAt: days(2), cwd: 'C:\\work\\catalog', origin: 'user', version: 4 },
+      events: [
+        msg(1, days(1), 1, 1, 'opencode-go', 'gpt-6-luna', { inputTokens: 3, outputTokens: 9, cacheWriteTokens: 71053 }),
+        msg(2, days(1), 2, 1, 'opencode-go', 'claude-haiku-5-5', { inputTokens: 4, outputTokens: 588, cacheWriteTokens: 145302 }),
+      ],
+    },
+  ])
+  applyHost(c, makePricing().pricing, cat.catalog)
+  const snap = (await c.getJson('all')).json
+  eq('catalog-backed session is fully priced', snap.stats.unpricedRequests, 0)
+  eq('catalog-backed token total intact', snap.stats.tokens.totalTokens, 71065 + 145894)
+  const gptExpected = Math.round((3 * 0.1 + 71053 * 0.125 + 9 * 0.5) * 7.2 * 1000)
+  const haikuExpected = Math.round((4 * 0.5 + 145302 * 0.625 + 588 * 2.5) * 7.2 * 1000)
+  eq('catalog-backed total cost in CNY nano', snap.stats.costNano, gptExpected + haikuExpected)
+  eq('catalog-backed gpt pricingModel', snap.models.find((m) => m.model === 'gpt-6-luna').pricingModel, 'gpt-6-luna')
+  eq('catalog-backed gpt pricingVersion', snap.models.find((m) => m.model === 'gpt-6-luna').pricingVersion, 'GPT-6 Luna')
+  eq('catalog-backed haiku tier pricingVersion', snap.models.find((m) => m.model === 'claude-haiku-5-5').pricingVersion, 'Claude Haiku 5.5')
+  eq('catalog metadata exposed on snapshot', snap.pricing.catalog.status + ':' + snap.pricing.catalog.source + ':' + snap.pricing.catalog.usdCnyRate, 'fresh:models.dev:7.2')
+  eq('catalog provider/model count exposed', snap.pricing.catalog.pricedModels, 2)
+  const badge = (await c.call('GET', SNAPSHOT_ROUTE + '?range=all&view=badge')).body
+  eq('badge payload also prices catalog models', JSON.parse(badge).stats.unpricedRequests, 0)
+  eq('badge pricing metadata includes catalog', JSON.parse(badge).pricing.catalog.status, 'fresh')
+}
+
+// Catalog refreshes reprice non-DeepSeek samples; a failed refresh keeps the last catalog price.
+{
+  const catalogWith = (inputRate) => parseModelsDevCatalog({
+    'opencode-go': { models: { 'gpt-6-luna': { id: 'gpt-6-luna', name: 'GPT-6 Luna', cost: { input: inputRate, output: 0.5, cache_read: 0.01, cache_write: 0.125 } } } },
+  }, { fetchedAt: now - 1000 })
+  const cat = makeCatalog({ catalog: catalogWith(0.1) })
+  const c = makeContext([
+    {
+      header: { id: 'session-catalog-refresh', createdAt: days(2), cwd: 'C:\\work\\catalog', origin: 'user', version: 4 },
+      events: [msg(1, days(1), 1, 1, 'opencode-go', 'gpt-6-luna', { inputTokens: 3, outputTokens: 9 })],
+    },
+  ])
+  applyHost(c, makePricing().pricing, cat.catalog)
+  const first = (await c.getJson('all')).json
+  eq('catalog initial price uses first input rate', first.stats.costNano, Math.round((3 * 0.1 + 9 * 0.5) * 7.2 * 1000))
+  cat.setCatalog(catalogWith(0.2))
+  const refreshed = (await c.getJson('all', true)).json
+  eq('catalog refresh reprices non-DeepSeek samples', refreshed.stats.costNano, Math.round((3 * 0.2 + 9 * 0.5) * 7.2 * 1000))
+  cat.setFailing(true)
+  const failed = (await c.getJson('all', true)).json
+  eq('failed catalog refresh keeps previous catalog price', failed.stats.costNano, refreshed.stats.costNano)
+  eq('failed catalog refresh is flagged in snapshot metadata', failed.pricing.catalog.refreshError, true)
+  eq('failed catalog refresh retains usable catalog stats', failed.pricing.catalog.pricedModels, 1)
 }
 
 console.log(`host checks: ${checks - failures}/${checks} passed`)

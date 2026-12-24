@@ -8,7 +8,13 @@ import {
   buildSnapshot,
   createLedger,
 } from './ledger.js'
-import { createPricingService, pricingView } from './pricing.js'
+import {
+  catalogView,
+  createModelCatalogService,
+  createPricingService,
+  pricingView,
+  resolveUsdCnyRate,
+} from './pricing.js'
 
 export const inject = ['webServer', 'sessionQuery']
 
@@ -21,6 +27,10 @@ function messageOf(error) {
 
 export function apply(ctx, config = {}) {
   const pricing = config && config.pricing ? config.pricing : createPricingService()
+  const catalog = config && config.catalog ? config.catalog : createModelCatalogService()
+  const usdCnyRate = Number.isFinite(config && config.usdCnyRate) && config.usdCnyRate > 0
+    ? config.usdCnyRate
+    : resolveUsdCnyRate()
   let ledgers = new Map()
   let ledgerPriceBook = null
   // Events seen during a scan, replayed after the ledger swap.
@@ -33,6 +43,27 @@ export function apply(ctx, config = {}) {
   const snapshotCache = new Map()
   const priceIds = new WeakMap()
   let nextPriceId = 1
+  const catalogIds = new WeakMap()
+  let nextCatalogId = 1
+  let combinedPriceBook = null
+  let combinedParts = { official: undefined, catalog: undefined, rate: NaN }
+
+  function currentPriceBook() {
+    const official = pricing.getState().book || null
+    const catalogBook = catalog.getState().catalog || null
+    if (combinedPriceBook
+      && combinedParts.official === official
+      && combinedParts.catalog === catalogBook
+      && combinedParts.rate === usdCnyRate) return combinedPriceBook
+    combinedPriceBook = {
+      ...(official && typeof official === 'object' ? official : {}),
+      models: Array.isArray(official && official.models) ? official.models : [],
+      catalog: catalogBook,
+      usdCnyRate,
+    }
+    combinedParts = { official, catalog: catalogBook, rate: usdCnyRate }
+    return combinedPriceBook
+  }
 
   function invalidateSnapshots() {
     cacheRevision += 1
@@ -46,6 +77,17 @@ export function apply(ctx, config = {}) {
       id = nextPriceId
       nextPriceId += 1
       priceIds.set(book, id)
+    }
+    return id
+  }
+
+  function catalogVersionOf(value) {
+    if (!value || typeof value !== 'object') return 0
+    let id = catalogIds.get(value)
+    if (!id) {
+      id = nextCatalogId
+      nextCatalogId += 1
+      catalogIds.set(value, id)
     }
     return id
   }
@@ -75,7 +117,7 @@ export function apply(ctx, config = {}) {
     return ledger
   }
 
-  function applyLive(id, header, event, priceBook = pricing.getState().book || null) {
+  function applyLive(id, header, event, priceBook = currentPriceBook()) {
     if (!id || !event) return
     let ledger = ledgers.get(id)
     let changed = false
@@ -103,7 +145,7 @@ export function apply(ctx, config = {}) {
    */
   function startRebuild() {
     if (rebuildingPromise) return rebuildingPromise
-    const priceBook = pricing.getState().book || null
+    const priceBook = currentPriceBook()
     const promise = (async () => {
       let records = []
       let listOk = true
@@ -155,7 +197,7 @@ export function apply(ctx, config = {}) {
         await rebuildingPromise
         continue
       }
-      const current = pricing.getState().book || null
+      const current = currentPriceBook()
       if (!ready || ledgerPriceBook !== current) {
         const ok = await startRebuild()
         if (!ok) return
@@ -166,11 +208,14 @@ export function apply(ctx, config = {}) {
   }
 
   async function prepare({ forcePrice = false, rescan = false } = {}) {
-    try {
-      await pricing.ensureFresh({ force: forcePrice })
-    } catch (error) {
-      console.warn(`[local-usage-cost] pricing unavailable: ${messageOf(error)}`)
-    }
+    await Promise.all([
+      Promise.resolve()
+        .then(() => pricing.ensureFresh({ force: forcePrice }))
+        .catch((error) => console.warn(`[local-usage-cost] pricing unavailable: ${messageOf(error)}`)),
+      Promise.resolve()
+        .then(() => catalog.ensureFresh({ force: forcePrice }))
+        .catch((error) => console.warn(`[local-usage-cost] model catalog unavailable: ${messageOf(error)}`)),
+    ])
     if (rescan) await startRebuild()
     await ensureLedgers()
   }
@@ -195,18 +240,24 @@ export function apply(ctx, config = {}) {
     const range = options.range || 'all'
     const view = options.view === 'badge' ? 'badge' : 'full'
     const pState = pricing.getState()
+    const cState = catalog.getState()
+    const pricingMeta = () => ({
+      ...pricingView(pState, now),
+      catalog: catalogView(cState, now, { usdCnyRate }),
+    })
     const build = () => (view === 'badge' ? buildBadgeSnapshot : buildSnapshot)(ledgers, {
       range,
       now,
       incomplete: incompleteNow(),
       failedSessions: failedSessions + (scanFailed ? 1 : 0),
-      pricing: pricingView(pState, now),
+      pricing: pricingMeta(),
     })
     if (range === '24h') return build()
     const dayKey = new Date(now + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
     const key = [
       range, view, cacheRevision, priceVersionOf(pState.book),
       pState.status || '', pState.error ? 1 : 0, pState.errorAt || 0, dayKey,
+      catalogVersionOf(cState.catalog), cState.status || '', cState.error ? 1 : 0, cState.errorAt || 0, usdCnyRate,
     ].join('|')
     const cached = snapshotCache.get(key)
     if (cached) {
@@ -214,7 +265,7 @@ export function apply(ctx, config = {}) {
         ...cached,
         generatedAt: now,
         range: { ...cached.range, endAt: now },
-        pricing: pricingView(pState, now),
+        pricing: pricingMeta(),
       }
     }
     const fresh = build()
@@ -284,7 +335,10 @@ export function apply(ctx, config = {}) {
     () => ctx.webServer.register({ kind: 'exact', path: SNAPSHOT_ROUTE, handler: handle }),
     'local-usage-cost: snapshot route',
   )
-  ctx.effect(() => () => pricing.dispose?.(), 'local-usage-cost: pricing')
+  ctx.effect(() => () => {
+    pricing.dispose?.()
+    catalog.dispose?.()
+  }, 'local-usage-cost: pricing & model catalog')
 
   void prepare()
 }

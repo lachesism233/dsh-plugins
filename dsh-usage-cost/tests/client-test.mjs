@@ -6,7 +6,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import { applyEvent, buildBadgeSnapshot, buildSnapshot, costNanoFor, createLedger } from '../ledger.js'
-import { PRICE_TTL_MS, parseDeepSeekPricingMarkdown, pricingView } from '../pricing.js'
+import { PRICE_TTL_MS, catalogView, parseDeepSeekPricingMarkdown, parseModelsDevCatalog, pricingView } from '../pricing.js'
 
 const require = createRequire(import.meta.url)
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://127.0.0.1:51790/', pretendToBeVisual: true })
@@ -36,8 +36,15 @@ function eq(name, actual, expected) {
 // input data
 const now = Date.now()
 const pricingFixture = fs.readFileSync(new URL('./fixtures/deepseek-pricing.md', import.meta.url), 'utf8')
-const priceBook = parseDeepSeekPricingMarkdown(pricingFixture, { fetchedAt: now })
-const pricingMeta = pricingView({ book: priceBook, status: 'fresh', error: null, errorAt: null }, now)
+const catalogFixture = fs.readFileSync(new URL('./fixtures/models-dev-opencode-go.json', import.meta.url), 'utf8')
+const catalog = parseModelsDevCatalog(catalogFixture, { fetchedAt: now })
+const officialPriceBook = parseDeepSeekPricingMarkdown(pricingFixture, { fetchedAt: now })
+const priceBook = { ...officialPriceBook, catalog, usdCnyRate: 7.2 }
+const catalogState = { catalog, status: 'fresh', error: null, errorAt: null }
+const pricingMeta = {
+  ...pricingView({ book: officialPriceBook, status: 'fresh', error: null, errorAt: null }, now),
+  catalog: catalogView(catalogState, now, { usdCnyRate: 7.2 }),
+}
 const rootDir = path.join(process.env.DSH_HOME, 'sessions')
 const files = []
 function walk(dir) {
@@ -427,7 +434,9 @@ const all = snaps.all
   check('chart readout defaults to peak day', textOf(root.querySelector('.luc-chart-readout')).includes('峰值') && textOf(root.querySelector('.luc-chart-readout')).includes(all.days.find((d) => d.costNano === Math.max(...all.days.map((x) => x.costNano))).date))
   const initialFooter = textOf(root.querySelector('.luc-chart-footer'))
   check('chart footer labels calendar-day average with day count and peak', initialFooter.includes('自然日日均') && initialFooter.includes(`· ${all.days.length} 天（含无用量日）`) && initialFooter.includes('单日最高') && initialFooter.includes(yuan(all.stats.costNano / all.days.length)), initialFooter)
-  eq('composition donut has 3 nonzero segments and an accessible label', root.querySelectorAll('.luc-donut-seg').length, 3)
+  const expectedDonutSegments = ['inputNano', 'cacheReadNano', 'cacheWriteNano', 'outputNano']
+    .filter((key) => (all.stats.costByBucket[key] || 0) > 0).length
+  check('composition donut has one nonzero segment per cost bucket', expectedDonutSegments >= 3 && root.querySelectorAll('.luc-donut-seg').length === expectedDonutSegments, `${root.querySelectorAll('.luc-donut-seg').length} vs ${expectedDonutSegments}`)
   check('donut aria label describes cost mix', root.querySelector('.luc-donut').getAttribute('aria-label').includes('费用构成环形图'))
   check('cost mix legend includes bucket labels, shares, compact tokens, cost', ['未缓存输入', '缓存读取', '输出', '%', 'tok', '¥'].every((s) => textOf(root.querySelector('.luc-mix-card')).includes(s)))
   check('savings callout mentions saved value and cache hit rate', textOf(root.querySelector('.luc-callout')).includes(yuan(all.stats.savedNano)) && textOf(root.querySelector('.luc-callout')).includes('缓存命中率'))
@@ -450,7 +459,7 @@ const all = snaps.all
   eq('table default order is cost desc', firstTitle, all.sessions[0].title)
   check('table shows origin badge for subagent rows', all.sessions.some((s) => s.origin === 'subagent') ? textOf(root.querySelector('.luc-table')).includes('子代理') : true)
   check('methodology is collapsed initially', root.querySelector('details.luc-method').open === false)
-  check('methodology summary present', textOf(root.querySelector('.luc-method-summary')).includes('数据口径、官方牌价与已知限制'))
+  check('methodology summary present', textOf(root.querySelector('.luc-method-summary')).includes('数据口径、牌价、模型目录与已知限制'))
   await click(app, root.querySelector('.luc-method-summary'))
   check('methodology opens on click', root.querySelector('details.luc-method').open === true)
   const methodText = textOf(root.querySelector('details.luc-method'))
@@ -458,7 +467,7 @@ const all = snaps.all
   check('methodology price table lists exact official models and rates', root.querySelectorAll('.luc-price-table tbody tr').length === 2 && methodText.includes('deepseek-flash') && methodText.includes('DeepSeek-V4.1-Flash-1214') && methodText.includes('deepseek-v4-pro') && methodText.includes('DeepSeek-V4-Pro-0813') && methodText.includes('0.02 / 0.04') && methodText.includes('0.15 / 0.3'))
   check('methodology shows rate fetch/expiry times and cache TTL', textOf(root.querySelector('.luc-method-foot')).includes('抓取于') && textOf(root.querySelector('.luc-method-foot')).includes('缓存至') && textOf(root.querySelector('.luc-method-foot')).includes('有效期 6 小时'))
   check('methodology explains exact model matching and unpriced behavior', methodText.includes('按模型名精确匹配') && methodText.includes('不套用其他模型价格'))
-  check('methodology notes local-only computation apart from official rates', methodText.includes('不发送遥测') && methodText.includes('除抓取 DeepSeek 官方牌价外'))
+  check('methodology notes local-only computation apart from official rates', methodText.includes('不发送遥测') && methodText.includes('除抓取 DeepSeek 官方牌价与 models.dev 模型目录外'))
   eq('all locale keys resolved on initial dashboard', app.missing.size, 0)
   eq('no React console errors on initial dashboard', consoleErrors.length, 0)
 
@@ -1002,7 +1011,7 @@ const all = snaps.all
   eq('preferences persisted range 30d', stored().range, '30d')
   await click(app, valueButton('显示指标', '费用'))
   eq('30d cost badge shows range + estimated cost', costEl().textContent, '近30天 · ' + yuan(thirty.costNano))
-  check('30d cost badge title gives estimated cost and caveat', costEl().title.includes('估算费用：' + yuan(thirty.costNano)) && costEl().title.includes('按 DeepSeek 官方牌价估算，不是实际账单'), costEl().title)
+  check('30d cost badge title gives estimated cost and caveat', costEl().title.includes('估算费用：' + yuan(thirty.costNano)) && costEl().title.includes('按公开牌价与模型目录价估算，不是实际账单'), costEl().title)
 
   const rolling = snaps['24h']
   await click(app, valueButton('统计范围', '近 24 小时'))
@@ -1188,11 +1197,11 @@ const all = snaps.all
     check('mixed scenario unknown model has zero cost', snap.sessions.find((s) => s.id === 'session-unpriced').costNano === 0)
     const { app, root, trailing } = await pricingApp(snap)
     const warnings = Array.from(root.querySelectorAll('.luc-banner')).map(textOf).join('\n')
-    check('dashboard warns about unpriced calls and tokens', warnings.includes('有 1 次调用（1.5K tok）未匹配到官方牌价') && warnings.includes('费用仅合计已定价部分'), warnings)
+    check('dashboard warns about unpriced calls and tokens', warnings.includes('有 1 次调用（1.5K tok）未匹配到可用牌价') && warnings.includes('费用仅合计已定价部分'), warnings)
     eq('hero cost is marked as a partial total', root.querySelector('.luc-hero-value').textContent, '≥ ' + yuan(knownCost))
     const badge = trailing.querySelector('[data-luc-sidebar-cost]')
     eq('sidebar cost badge marks partial pricing', badge.textContent, '全部 · ≥ ' + yuan(knownCost))
-    check('sidebar title explains partial unpriced calls', badge.title.includes('其中 1 次调用未匹配到官方牌价，费用仅合计已定价部分') && badge.title.includes('按 DeepSeek 官方牌价估算，不是实际账单'), badge.title)
+    check('sidebar title explains partial unpriced calls', badge.title.includes('其中 1 次调用未匹配到可用牌价，费用仅合计已定价部分') && badge.title.includes('按公开牌价与模型目录价估算，不是实际账单'), badge.title)
     const modelRows = Array.from(root.querySelectorAll('.luc-rank-card')[0].querySelectorAll('.luc-rank-row'))
     const knownModelRow = modelRows.find((row) => textOf(row).includes('deepseek-v4.1-flash'))
     const unknownModelRow = modelRows.find((row) => textOf(row).includes('claude-opus-pro'))
@@ -1205,7 +1214,7 @@ const all = snaps.all
     eq('priced session cost cell shows known cost', pricedRow.querySelector('.luc-cost-cell').textContent, yuan(knownCost))
     await click(app, unknownRow.querySelector('.luc-session-toggle'))
     const detail = root.querySelector('.luc-detail-row')
-    check('expanded unpriced session explains excluded cost', textOf(detail).includes('其中 1 次调用未匹配到官方牌价，费用未计入'))
+    check('expanded unpriced session explains excluded cost', textOf(detail).includes('其中 1 次调用未匹配到可用牌价，费用未计入'))
     eq('unpriced session detail total shows —', detail.querySelector('.luc-detail-total .luc-detail-cost').textContent, '—')
     await click(app, root.querySelector('.luc-display-trigger'))
     eq('settings preview mirrors the partial-priced badge', root.querySelector('[data-luc-display-preview]').textContent, badge.textContent)
@@ -1225,10 +1234,10 @@ const all = snaps.all
     const { app, root, trailing } = await pricingApp(snap)
     eq('all-unpriced hero shows —', root.querySelector('.luc-hero-value').textContent, '—')
     const warnings = Array.from(root.querySelectorAll('.luc-banner')).map(textOf).join('\n')
-    check('all-unpriced dashboard warning shown', warnings.includes('未匹配到官方牌价') && warnings.includes('费用仅合计已定价部分'), warnings)
+    check('all-unpriced dashboard warning shown', warnings.includes('未匹配到可用牌价') && warnings.includes('费用仅合计已定价部分'), warnings)
     const badge = trailing.querySelector('[data-luc-sidebar-cost]')
     eq('all-unpriced sidebar badge shows —', badge.textContent, '全部 · —')
-    check('all-unpriced sidebar title explains unavailable cost', badge.title.includes('所选范围的调用均未匹配到官方牌价，费用暂不可用'), badge.title)
+    check('all-unpriced sidebar title explains unavailable cost', badge.title.includes('所选范围的调用均未匹配到可用牌价，费用暂不可用'), badge.title)
     await click(app, root.querySelector('.luc-display-trigger'))
     eq('all-unpriced preview matches —', root.querySelector('[data-luc-display-preview]').textContent, '全部 · —')
     eq('no missing keys with all-unpriced UI', app.missing.size, 0)
@@ -1269,6 +1278,70 @@ const all = snaps.all
     await click(app, root.querySelector('.luc-method-summary'))
     check('methodology reports failed refresh while cache valid', textOf(root.querySelector('.luc-method')).includes('上次牌价刷新失败，继续使用'))
     eq('no missing keys with refresh-error UI', app.missing.size, 0)
+    await cleanupApp(app)
+  }
+
+  // Non-DeepSeek models priced from the models.dev catalog (with tier pricing and USD→CNY conversion).
+  {
+    const at = Date.now()
+    const sampleTime = at - 1000
+    const session = createLedger({ id: 'session-catalog-price', cwd: 'C:\\work\\catalog', origin: 'user' }, priceBook)
+    session.meta.title = 'Catalog priced session'
+    applyEvent(session, {
+      type: 'assistant/message', seq: 0, time: sampleTime,
+      data: {
+        turn: 1, step: 1,
+        message: { source: { provider: 'opencode-go', model: 'gpt-6-luna' } },
+        usage: { inputTokens: 3, outputTokens: 9, cacheWriteTokens: 71053 },
+      },
+    })
+    const snap = buildSnapshot(new Map([['session-catalog-price', session]]), { now: at, range: 'all', pricing: pricingMeta })
+    const expected = Math.round((3 * 0.1 + 71053 * 0.125 + 9 * 0.5) * 7.2 * 1000)
+    eq('catalog scenario has no unpriced calls', snap.stats.unpricedRequests, 0)
+    eq('catalog scenario cost matches USD list prices converted at 7.2', snap.stats.costNano, expected)
+    eq('catalog scenario model pricingVersion', snap.models[0].pricingVersion, 'GPT-6 Luna')
+    const { app, root, trailing } = await pricingApp(snap)
+    eq('catalog scenario hero shows full estimated cost', root.querySelector('.luc-hero-value').textContent, yuan(expected))
+    check('catalog scenario shows no unpriced warning', !root.querySelector('.luc-banner'))
+    eq('catalog scenario sidebar badge shows full cost without ≥', trailing.querySelector('[data-luc-sidebar-cost]').textContent, '全部 · ' + yuan(expected))
+    const row = Array.from(root.querySelectorAll('.luc-rank-card')[0].querySelectorAll('.luc-rank-row')).find((el) => textOf(el).includes('gpt-6-luna'))
+    check('catalog scenario model chip shows its catalog pricing id', row && row.querySelector('.luc-family-chip').textContent === 'gpt-6-luna' && row.querySelector('.luc-family-chip').title === 'GPT-6 Luna', row ? textOf(row) : 'missing')
+    await click(app, root.querySelector('.luc-method-summary'))
+    const methodText = textOf(root.querySelector('.luc-method'))
+    const catalogBlock = root.querySelector('.luc-method-catalog')
+    check('methodology explains models.dev tier pricing and exchange rate', methodText.includes('models.dev 公共目录') && methodText.includes('1 USD = 7.2 CNY') && methodText.includes('阶梯') && methodText.includes('DSH_USAGE_USD_CNY'), methodText.slice(0, 300))
+    check('methodology renders catalog metadata block', Boolean(catalogBlock) && catalogBlock.getAttribute('data-luc-catalog') === 'fresh' && textOf(catalogBlock).includes('其他模型目录（models.dev）') && textOf(catalogBlock).includes('56 个已定价模型') && textOf(catalogBlock).includes('models.dev/api.json'), catalogBlock ? textOf(catalogBlock) : 'missing')
+    check('methodology footer names both fetched sources', methodText.includes('DeepSeek 官方牌价与 models.dev 模型目录') && textOf(root.querySelector('.luc-price-table')).includes('deepseek-flash'))
+    eq('no missing keys with catalog pricing UI', app.missing.size, 0)
+    eq('no errors with catalog pricing UI', consoleErrors.length, 0)
+    await cleanupApp(app)
+  }
+
+  // Official DeepSeek rates unavailable does not hide catalog-priced non-DeepSeek cost.
+  {
+    const at = Date.now()
+    const session = createLedger({ id: 'session-catalog-only', cwd: 'C:\\work\\catalog', origin: 'user' }, priceBook)
+    applyEvent(session, {
+      type: 'assistant/message', seq: 0, time: at - 1000,
+      data: {
+        turn: 1, step: 1,
+        message: { source: { provider: 'opencode-go', model: 'hy4-flash' } },
+        usage: { inputTokens: 94911, outputTokens: 70 },
+      },
+    })
+    const snap = buildSnapshot(new Map([['session-catalog-only', session]]), { now: at, range: 'all', pricing: pricingMeta })
+    snap.pricing = { ...snap.pricing, status: 'unavailable', fetchedAt: null, expiresAt: null, models: [], checkedAt: null }
+    const expected = Math.round((94911 * 0.07 + 70 * 0.281) * 7.2 * 1000)
+    eq('catalog-only cost independent of official book', snap.stats.costNano, expected)
+    const { app, root, trailing } = await pricingApp(snap)
+    eq('official unavailable still shows catalog-priced hero cost', root.querySelector('.luc-hero-value').textContent, yuan(expected))
+    check('official unavailable warning remains visible', textOf(root.querySelector('.luc-banner')).includes('DeepSeek 官方牌价暂不可用'))
+    eq('official unavailable still shows catalog-priced sidebar badge', trailing.querySelector('[data-luc-sidebar-cost]').textContent, '全部 · ' + yuan(expected))
+    await click(app, root.querySelector('.luc-method-summary'))
+    check('methodology keeps catalog metadata when official rates unavailable',
+      Boolean(root.querySelector('.luc-method-catalog')) && root.querySelector('.luc-method-catalog').getAttribute('data-luc-catalog') === 'fresh' && textOf(root.querySelector('.luc-method')).includes('当前没有可用的 DeepSeek 官方牌价'),
+      (root.querySelector('.luc-method-catalog') ? root.querySelector('.luc-method-catalog').getAttribute('data-luc-catalog') : 'no catalog') + ' | ' + textOf(root.querySelector('.luc-method')).slice(0, 600))
+    eq('no missing keys with official unavailable + catalog', app.missing.size, 0)
     await cleanupApp(app)
   }
 }

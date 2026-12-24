@@ -1,5 +1,5 @@
 /** Pure ledger: folds session usage, prices samples with an official price book, and aggregates snapshots. */
-import { pricingView, resolveModelPrice } from './pricing.js'
+import { DEFAULT_USD_CNY_RATE, pricingView, resolveCatalogPrice, resolveModelPrice } from './pricing.js'
 
 export const CURRENCY = 'CNY'
 export const SYMBOL = '¥'
@@ -53,11 +53,43 @@ function count(value) {
  * Price one sample in nano-CNY using the model's exact entry in the official book.
  * Unknown models are returned as unpriced instead of borrowing another model's rates.
  */
-export function priceUsage(model, buckets, timeMs, priceBook) {
+export function priceUsage(model, buckets, timeMs, priceBook, provider = null) {
   const entry = resolveModelPrice(priceBook, model)
   const peak = isPeakTime(timeMs)
   const index = peak ? 1 : 0
   if (!entry) {
+    const catalogEntry = resolveCatalogPrice(priceBook, provider, model)
+    if (catalogEntry) {
+      const fx = Number.isFinite(priceBook && priceBook.usdCnyRate) && priceBook.usdCnyRate > 0
+        ? priceBook.usdCnyRate
+        : DEFAULT_USD_CNY_RATE
+      const inputTotal = buckets.input + buckets.read + buckets.write
+      let rates = catalogEntry.cost
+      let matchedAbove = -1
+      for (const tier of rates.tiers || []) {
+        if (inputTotal > tier.inputTokensAbove && tier.inputTokensAbove > matchedAbove) {
+          rates = tier
+          matchedAbove = tier.inputTokensAbove
+        }
+      }
+      const inputNano = Math.round(buckets.input * rates.input * fx * 1000)
+      const cacheReadNano = Math.round(buckets.read * rates.cacheRead * fx * 1000)
+      const cacheWriteNano = Math.round(buckets.write * rates.cacheWrite * fx * 1000)
+      const outputNano = Math.round(buckets.output * rates.output * fx * 1000)
+      const savedNano = Math.round(buckets.read * Math.max(0, rates.input - rates.cacheRead) * fx * 1000)
+      return {
+        costNano: inputNano + cacheReadNano + cacheWriteNano + outputNano,
+        inputNano,
+        cacheReadNano,
+        cacheWriteNano,
+        outputNano,
+        savedNano,
+        peak,
+        priced: true,
+        pricingModel: catalogEntry.id,
+        pricingVersion: catalogEntry.name || null,
+      }
+    }
     return {
       costNano: 0, inputNano: 0, cacheReadNano: 0, cacheWriteNano: 0, outputNano: 0,
       savedNano: 0, peak, priced: false, pricingModel: null, pricingVersion: null,
@@ -84,8 +116,8 @@ export function priceUsage(model, buckets, timeMs, priceBook) {
 }
 
 /** Estimated cost of one usage sample in nano-CNY (0 when the model is unpriced). */
-export function costNanoFor(model, buckets, timeMs, priceBook) {
-  return priceUsage(model, buckets, timeMs, priceBook).costNano
+export function costNanoFor(model, buckets, timeMs, priceBook, provider = null) {
+  return priceUsage(model, buckets, timeMs, priceBook, provider).costNano
 }
 
 export function emptyTokens() {
@@ -247,7 +279,7 @@ export function applyEvent(ledger, event) {
     return ledger
   }
 
-  const cost = priceUsage(ledger.model, buckets, event.time, ledger.priceBook)
+  const cost = priceUsage(ledger.model, buckets, event.time, ledger.priceBook, ledger.provider)
   const tokens = emptyTokens()
   tokens.uncachedInputTokens = input
   tokens.cacheReadTokens = read

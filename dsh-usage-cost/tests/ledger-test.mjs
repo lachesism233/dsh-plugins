@@ -14,7 +14,7 @@ import {
   priceUsage,
   rangeWindow,
 } from '../ledger.js'
-import { parseDeepSeekPricingMarkdown, pricingView, resolveModelPrice } from '../pricing.js'
+import { parseDeepSeekPricingMarkdown, parseModelsDevCatalog, pricingView, resolveModelPrice } from '../pricing.js'
 
 let failures = 0
 let checks = 0
@@ -437,6 +437,57 @@ eq('owned event applies normally', inherited.samples.length, 1)
   eq('hour includes unpriced tokens', snap.hours[0].unpricedTokens, 2650)
   eq('hour priced request count excludes unpriced', snap.hours[0].requests, 3)
   eq('pricing metadata lists official models, not observed unknown model', snap.pricing.models.some((m) => m.id === 'claude-opus-pro'), false)
+}
+
+// Non-DeepSeek models use the provider/model catalog when the official DeepSeek book has no match.
+{
+  const catalog = parseModelsDevCatalog({
+    'opencode-go': {
+      models: {
+        'gpt-6-luna': {
+          id: 'gpt-6-luna', name: 'GPT-6 Luna',
+          cost: {
+            input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125,
+            tiers: [{ input: 0.2, output: 0.75, cache_read: 0.02, cache_write: 0.25, tier: { type: 'context', size: 272000 } }],
+          },
+        },
+        'claude-haiku-5-5': {
+          id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5',
+          cost: {
+            input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125,
+            tiers: [{ input: 0.5, output: 2.5, cache_read: 0.05, cache_write: 0.625, tier: { type: 'context', size: 100000 } }],
+          },
+        },
+      },
+    },
+  }, { fetchedAt: bj('2026-12-24T00:00:00') })
+  const catalogBook = { ...priceBook, catalog, usdCnyRate: 7.2 }
+  const providerSession = createLedger({ id: 'session-catalog-price', cwd: 'C:\\work\\catalog', origin: 'user' }, catalogBook)
+  applyEvent(providerSession, {
+    type: 'assistant/message', seq: 0, time: bj('2026-12-24T10:00:00'),
+    data: { turn: 1, step: 1, message: { source: { provider: 'opencode-go', model: 'gpt-6-luna' } }, usage: { inputTokens: 3, outputTokens: 9, cacheWriteTokens: 71053 } },
+  })
+  applyEvent(providerSession, {
+    type: 'assistant/message', seq: 1, time: bj('2026-12-24T10:05:00'),
+    data: { turn: 1, step: 2, message: { source: { provider: 'opencode-go', model: 'claude-haiku-5-5' } }, usage: { inputTokens: 4, outputTokens: 588, cacheWriteTokens: 145302 } },
+  })
+  eq('catalog priced sample count', providerSession.samples.filter((s) => s.priced).length, 2)
+  eq('catalog sample pricingModel', providerSession.samples[0].pricingModel, 'gpt-6-luna')
+  eq('catalog sample pricingVersion', providerSession.samples[0].pricingVersion, 'GPT-6 Luna')
+  eq('catalog sample cost', providerSession.samples[0].costNano, Math.round((3 * 0.1 + 71053 * 0.125 + 9 * 0.5) * 7.2 * 1000))
+  eq('catalog tier sample cost', providerSession.samples[1].costNano, Math.round((4 * 0.5 + 145302 * 0.625 + 588 * 2.5) * 7.2 * 1000))
+  eq('catalog sample peak flag', providerSession.samples[0].peak, true)
+  const providerSnap = buildSnapshot(new Map([['session-catalog-price', providerSession]]), { now: bj('2026-12-24T12:00:00'), range: 'all', pricing: pricingMeta() })
+  eq('catalog models are priced in snapshot', providerSnap.stats.unpricedRequests, 0)
+  eq('catalog models carry pricingModel in aggregates', providerSnap.models.find((m) => m.model === 'gpt-6-luna').pricingModel, 'gpt-6-luna')
+  eq('catalog providers stay distinct', providerSnap.models.find((m) => m.model === 'gpt-6-luna').provider, 'opencode-go')
+  const wrongProvider = createLedger({ id: 'session-catalog-other', cwd: 'C:\\work\\catalog', origin: 'user' }, catalogBook)
+  applyEvent(wrongProvider, {
+    type: 'assistant/message', seq: 0, time: bj('2026-12-24T10:00:00'),
+    data: { turn: 1, step: 1, message: { source: { provider: 'other-provider', model: 'gpt-6-luna' } }, usage: { inputTokens: 3, outputTokens: 9 } },
+  })
+  eq('catalog does not price a different provider', wrongProvider.samples[0].priced, false)
+  eq('catalog default rate applies when book omits fx', priceUsage('gpt-6-luna', { input: 1_000_000, read: 0, write: 0, output: 0 }, bj('2026-12-24T10:00:00'), { models: [], catalog }, 'opencode-go').costNano, Math.round(0.2 * 7.2 * 1e9))
 }
 
 // real corpus invariants
