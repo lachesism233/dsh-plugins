@@ -26,6 +26,7 @@ export const FX_RETRY_MS = 2 * 60 * 1000
 export const FX_FETCH_TIMEOUT_MS = 8000
 export const FX_MAX_BYTES = 64 * 1024
 
+const USER_AGENT = 'dsh-usage-cost/0.13.0'
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]*-[a-z0-9._-]+$/i
 
@@ -284,7 +285,7 @@ export function createModelCatalogService(options = {}) {
       const response = await fetchImpl(MODEL_CATALOG_URL, {
         method: 'GET',
         redirect: 'follow',
-        headers: { Accept: 'application/json', 'User-Agent': 'dsh-usage-cost/0.11.0' },
+        headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
         signal: localController ? localController.signal : undefined,
       })
       if (!response || !response.ok) throw new Error('HTTP ' + (response ? response.status : 'error'))
@@ -501,7 +502,7 @@ export function createExchangeRateService(options = {}) {
         const response = await fetchImpl(url, {
           method: 'GET',
           redirect: 'follow',
-          headers: { Accept: 'application/json', 'User-Agent': 'dsh-usage-cost/0.12.0' },
+          headers: { Accept: 'application/json', 'User-Agent': USER_AGENT },
           signal: localController ? localController.signal : undefined,
         })
         if (!response || !response.ok) throw new Error('HTTP ' + (response ? response.status : 'error'))
@@ -874,7 +875,7 @@ export function createPricingService(options = {}) {
         redirect: 'follow',
         headers: {
           Accept: 'text/markdown, text/plain;q=0.9, */*;q=0.1',
-          'User-Agent': 'dsh-usage-cost/0.5.0',
+          'User-Agent': USER_AGENT,
         },
         signal: localController ? localController.signal : undefined,
       })

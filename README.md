@@ -7,7 +7,7 @@ Lachesism233 的 DeepSeek Harness（DSH）插件合集。每个子目录都是�
 
 | 插件 | 包名 | 版本 | 说明 |
 | --- | --- | --- | --- |
-| [`dsh-usage-cost`](./dsh-usage-cost/README.md) | `@local/dsh-usage-cost` | 0.12.0 | 本地用量与费用账本：DeepSeek 模型按精确模型名匹配官方牌价（缓存 6 小时）；其他模型按“提供方 + 模型名”匹配 models.dev 公共目录（缓存 24 小时），并以**实时 USD/CNY 汇率**折算人民币估算（汇率与牌价并行刷新，缓存 6 小时、失败重试，无缓存时回退 7.2）；支持滚动近 24 小时范围与稳定时钟对齐分桶；趋势图自动细分到分钟 / 小时 / 天 / 周，支持柱状 / 平滑折线与键盘导航；看板记住上次范围与指标 / 图形选择；侧边栏角标使用精简快照并可自定义。 |
+| [`dsh-usage-cost`](./dsh-usage-cost/README.md) | `@local/dsh-usage-cost` | 0.13.0 | 本地用量与费用账本（适配 DSH 0.4.0）：DeepSeek 模型按精确模型名匹配官方牌价（缓存 6 小时）；其他模型按“提供方 + 模型名”匹配 models.dev 公共目录（缓存 24 小时），并以**实时 USD/CNY 汇率**折算人民币估算（汇率与牌价并行刷新，缓存 6 小时、失败重试，无缓存时回退 7.2）；支持滚动近 24 小时范围与稳定时钟对齐分桶；趋势图自动细分到分钟 / 小时 / 天 / 周，支持柱状 / 平滑折线与键盘导航；看板记住上次范围与指标 / 图形选择；侧边栏角标使用精简快照并可自定义。 |
 
 ## 插件简介：dsh-usage-cost
 
@@ -61,7 +61,7 @@ plugin_manager(action: "remove_bundle", target: "@local/dsh-usage-cost")
 
 ## 要求
 
-- DSH Web（桌面版或 `dsh web`）。当前版本在 DSH `0.3.0-rc.3` 上开发与验证，`engines.dsh` 为 `^0.3.0-rc.3`；跨 DSH 大版本可能不兼容，升级 DSH 后请回归一次。
+- DSH Web（桌面版或 `dsh web`）。当前版本在 DSH `0.4.0-rc.1` 上开发与验证，`engines.dsh` 为 `^0.4.0-rc.1`（覆盖 `0.4.0` 及后续 `0.4.x`）；跨 DSH 大版本可能不兼容，升级 DSH 后请回归一次。
 - 无第三方运行时依赖、无构建步骤：`index.js`、`ledger.js`、`pricing.js` 与预构建的 `client.js` 就是运行产物。
 - 只读取当前 Host 可见的本机会话日志；不需要任何凭据。网络请求只在首次或缓存过期后发生：从 `api-docs.deepseek.com` 获取官方牌价（缓存 6 小时）、从 `models.dev/api.json` 获取非 DeepSeek 模型目录（缓存 24 小时，约 7 MB 原始 JSON）、从 `open.er-api.com` 获取实时 USD/CNY 汇率（主源失败时尝试 `api.frankfurter.dev`，缓存 6 小时）；离线时可使用尚未过期的缓存，缓存失效时如实显示对应模型未定价 / 牌价不可用，汇率无缓存时以 7.2 回退估算并标注。
 
