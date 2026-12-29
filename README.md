@@ -8,6 +8,7 @@ Lachesism233 的 DeepSeek Harness（DSH）插件合集。每个子目录都是�
 | 插件 | 包名 | 版本 | 说明 |
 | --- | --- | --- | --- |
 | [`dsh-usage-cost`](./dsh-usage-cost/README.md) | `@local/dsh-usage-cost` | 0.13.0 | 本地用量与费用账本（适配 DSH 0.4.0）：DeepSeek 模型按精确模型名匹配官方牌价（缓存 6 小时）；其他模型按“提供方 + 模型名”匹配 models.dev 公共目录（缓存 24 小时），并以**实时 USD/CNY 汇率**折算人民币估算（汇率与牌价并行刷新，缓存 6 小时、失败重试，无缓存时回退 7.2）；支持滚动近 24 小时范围与稳定时钟对齐分桶；趋势图自动细分到分钟 / 小时 / 天 / 周，支持柱状 / 平滑折线与键盘导航；看板记住上次范围与指标 / 图形选择；侧边栏角标使用精简快照并可自定义。 |
+| [`dsh-hindsight-workbench`](./dsh-hindsight-workbench/README.md) | `@local/dsh-hindsight-workbench` | 0.1.0 | 已有 Hindsight 记忆的只读人机界面：侧边栏「Hindsight 记忆」打开概览、Pages 浏览 / 搜索 / 阅读、原始记忆检索、文档与操作列表、显式深度回忆（reflect）；自动按工作区解析 bank 并可手动切换任意银行。Host 读取 `~/.hindsight/coding-agent.json` 并经同源会话认证路由代理 Hindsight HTTP API v1，Token 不出 Host；不写入、不改变上游自动召回 / 写回 / 注入。 |
 
 ## 插件简介：dsh-usage-cost
 
@@ -16,6 +17,14 @@ Lachesism233 的 DeepSeek Harness（DSH）插件合集。每个子目录都是�
 - **数据与隐私**：用量只读本机 `$DSH_HOME/sessions` 会话日志；Host 只注册经 DSH 会话认证的只读本地快照端点；不需要 API key、不发送遥测。对外请求只有 Host 抓取 [DeepSeek 官方牌价页](https://api-docs.deepseek.com/zh-cn/quick_start/pricing)（缓存 6 小时）、[models.dev 模型目录](https://models.dev/api.json)（缓存 24 小时）和 [USD/CNY 实时汇率](https://open.er-api.com/v6/latest/USD)（主源失败时尝试 [frankfurter.dev](https://api.frankfurter.dev/v1/latest?base=USD&symbols=CNY)，缓存 6 小时）；点「刷新」会同时重抓。
 - **费用口径**：DeepSeek 模型优先按精确模型名匹配从 [DeepSeek 模型 & 价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) 抓取到的官方牌价，再按事件发生时的北京时间峰谷时段逐次估算。其他模型按模型路由的「提供方 + 模型名」匹配 models.dev 公共目录（美元 / 百万 tokens，含上下文阶梯价），再按实时 USD/CNY 汇率折算为人民币估算；汇率与牌价并行刷新，无可用汇率时回退 1 USD = 7.2 CNY，设置 `DSH_USAGE_USD_CNY` 可固定覆盖。两个来源都匹配不到的模型标记为未定价，不套用其他模型价格。**所有费用均为估算，不是实际账单**；详细口径与限制见 [插件说明](./dsh-usage-cost/README.md)。
 - **不接管输入框**：插件不占用 `conversation.composer.dock`，输入框下方仍是 DSH 内置用量显示。
+
+## 插件简介：dsh-hindsight-workbench
+
+- **只读记忆工作台**：本机若已安装 `@vectorize-io/hindsight-coding-agents`（或其他写入 Hindsight 的客户端），侧边栏会出现 **「Hindsight 记忆」**（英文界面为 `Hindsight memory`），打开后有五个页签：**概览 / Pages / 记忆 / 文档 / 深度回忆**。它只展示已有记忆，不提供写入、纠正、删除、重建 Pages 或编辑银行配置的入口，也不改动上游的自动召回、写回与注入。
+- **概览与工作区**：显示记忆节点 / 文档 / Pages / 待处理操作数、节点构成、最后写入与整合时间；顶部工作区来自 DSH 的 `useWorkspaces`，默认按 Hindsight 的 `mapPathToBank` → 静态 `bankId` → `bankIdTemplate`（默认 `coding-agent::{gitProject}`）规则自动解析银行，也可手动切换任意 bank。当前工作区还没有 Pages 时会给出空态并引导去「记忆」页签搜索原始记忆。
+- **Pages、记忆与深度回忆**：Pages 页支持树形浏览、关键词搜索、阅读 Markdown（剥离 frontmatter、点击 `[[page:<id>]]` 跳转）；「记忆」用 `memories/recall` 显式搜索原始记忆；「深度回忆」用 `memories/reflect` 显式发起推理。后两者**不会自动运行**，都支持取消与超时提示。文档列表只显示元数据（ID、标签、时间、事实数），不显示原文。
+- **数据与隐私**：Host 每次请求重新读取 Hindsight 配置（默认 `~/.hindsight/coding-agent.json`，可用 `HINDSIGHT_CONFIG` 指定），并只调用 Hindsight HTTP API v1 的只读查询端点；API Token 只留在 Host，不会下发到浏览器、日志或错误消息。页面只访问 DSH 同源会话认证路由 `/dsh-hindsight-workbench/*`，不直连 Hindsight、无遥测、无第三方资源。详细规则、限制与路由清单见 [插件说明](./dsh-hindsight-workbench/README.md)。
+- **环境要求**：DSH Web 0.4.0-rc.2（`engines.dsh: ^0.4.0-rc.2`），一个可达的 Hindsight 服务及可用配置；无第三方运行时依赖、无构建步骤。
 
 ## 安装插件
 
@@ -49,6 +58,8 @@ plugin_manager(
 
 安装后刷新 DSH 页面，侧边栏会出现「用量与费用」。首次使用若未显示，请在 **插件** 页面确认 `@local/dsh-usage-cost` 已启用。
 
+`dsh-hindsight-workbench` 的安装方式相同：把上面示例里的 `dsh-usage-cost` 换成 `dsh-hindsight-workbench`（包名 `@local/dsh-hindsight-workbench`），安装后侧边栏会出现「Hindsight 记忆」；它使用已有的 Hindsight 配置，不需要在插件里另配 Token。
+
 ### 卸载或停用
 
 在 **插件** 页面停用 / 移除 `@local/dsh-usage-cost`；或：
@@ -59,11 +70,14 @@ plugin_manager(action: "remove_bundle", target: "@local/dsh-usage-cost")
 
 停用或移除后，侧边栏入口、角标和看板消失；输入框下方仍保持 DSH 内置用量显示。
 
+`dsh-hindsight-workbench` 在 **插件** 页面停用 / 移除 `@local/dsh-hindsight-workbench`，或 `plugin_manager(action: "remove_bundle", target: "@local/dsh-hindsight-workbench")`；停用后不影响 Hindsight 里的数据、配置或上游插件。
+
 ## 要求
 
-- DSH Web（桌面版或 `dsh web`）。当前版本在 DSH `0.4.0-rc.1` 上开发与验证，`engines.dsh` 为 `^0.4.0-rc.1`（覆盖 `0.4.0` 及后续 `0.4.x`）；跨 DSH 大版本可能不兼容，升级 DSH 后请回归一次。
+- DSH Web（桌面版或 `dsh web`）。`dsh-usage-cost` 在 DSH `0.4.0-rc.1` 上开发与验证，`engines.dsh` 为 `^0.4.0-rc.1`；`dsh-hindsight-workbench` 在 DSH `0.4.0-rc.2` 上开发与验证，`engines.dsh` 为 `^0.4.0-rc.2`（两者均覆盖后续 `0.4.x`）；跨 DSH 大版本可能不兼容，升级 DSH 后请回归一次。
 - 无第三方运行时依赖、无构建步骤：`index.js`、`ledger.js`、`pricing.js` 与预构建的 `client.js` 就是运行产物。
 - 只读取当前 Host 可见的本机会话日志；不需要任何凭据。网络请求只在首次或缓存过期后发生：从 `api-docs.deepseek.com` 获取官方牌价（缓存 6 小时）、从 `models.dev/api.json` 获取非 DeepSeek 模型目录（缓存 24 小时，约 7 MB 原始 JSON）、从 `open.er-api.com` 获取实时 USD/CNY 汇率（主源失败时尝试 `api.frankfurter.dev`，缓存 6 小时）；离线时可使用尚未过期的缓存，缓存失效时如实显示对应模型未定价 / 牌价不可用，汇率无缓存时以 7.2 回退估算并标注。
+- `dsh-hindsight-workbench` 需要既有 Hindsight 服务与配置（自托管 / 云端 / daemon）；它不安装、不启动 Hindsight，本身也不发起除配置好的 Hindsight 服务以外的网络请求。
 
 ## 目录约定
 
@@ -72,7 +86,7 @@ dsh-plugins/
 ├── README.md
 ├── LICENSE
 ├── .gitignore
-└── dsh-usage-cost/               # 一个可独立安装的 bundle
+├── dsh-usage-cost/               # 一个可独立安装的 bundle
     ├── package.json              # dsh.bundle.patch + dsh.client
     ├── cordis.patch.yml          # 插入 profile 的 Loader 行
     ├── index.js                  # Host half（ESM）
@@ -83,6 +97,16 @@ dsh-plugins/
     ├── icon.svg                  # 插件图标
     ├── README.md                 # 插件说明、口径、限制
     └── tests/                    # 本地测试（不进入 bundle 运行时）
+└── dsh-hindsight-workbench/      # 只读 Hindsight 记忆工作台（另一个可独立安装的 bundle）
+    ├── package.json              # dsh.bundle.patch + dsh.client
+    ├── cordis.patch.yml          # 插入 profile 的 Loader 行
+    ├── index.js                  # Host half：同源路由、参数校验、响应裁剪与错误映射
+    ├── hindsight.js              # Hindsight 配置 / bank 解析 + 只读 HTTP 客户端
+    ├── client.js                 # Client half（侧边栏入口 + 概览 / Pages / 记忆 / 文档 / 深度回忆）
+    ├── locale/*.json             # Plugin Manager 展示文案（8 种语言）
+    ├── icon.svg                  # 插件图标
+    ├── README.md                 # 插件说明、配置、限制与路由清单
+    └── tests/                    # Host / Client / 配置解析测试（不进入 bundle 运行时）
 ```
 
 ## 开发与测试
@@ -94,6 +118,16 @@ npm test
 ```
 
 测试包含官方牌价解析与缓存/过期/重试用例（`pricing-test.mjs`，本地 fixture + 假 fetch，不联网）、纯函数与合成事件用例，以及读取本机真实 `$DSH_HOME/sessions` 的本地集成用例（`ledger-test.mjs`、`client-test.mjs`）；后者需要本机有 DSH 会话数据。测试不会把会话内容写入仓库。测试依赖 React、ReactDOM、jsdom 只安装在 `dsh-usage-cost/tests/`，不会进入插件运行时。
+
+`dsh-hindsight-workbench` 的测试同样使用 Node 内置 test runner，另需在 `dsh-hindsight-workbench/tests/` 安装测试专用依赖（React / ReactDOM / jsdom）：
+
+```powershell
+cd dsh-hindsight-workbench\tests
+npm install
+npm test
+```
+
+当前 56 项测试覆盖配置分层、token 回退与 linked worktree 的 bank 解析、Hindsight HTTP 客户端（超时 / 取消 / 脱敏 / 重定向禁止）、Host 同源路由与错误映射，以及用 jsdom + React 渲染真实 `client.js` 的界面流程。详见 [插件 README 的开发与测试](./dsh-hindsight-workbench/README.md#开发与测试)。
 
 ## 许可
 

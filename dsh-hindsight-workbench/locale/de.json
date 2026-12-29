@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Hindsight-Gedächtnis",
+    "description": "Fügt in der Seitenleiste den schreibgeschützten Eintrag „Hindsight memory“ hinzu: eine Übersicht über Knoten, Dokumente, Pages und Vorgänge, Pages als Baum oder per Suche mit Markdown-Lesansicht, die bewusste Suche in den Roh-Erinnerungen und eine Reflexionsfrage sowie Listen von Dokumenten und Vorgängen; die Bank wird aus dem Arbeitsbereich aufgelöst und lässt sich auch manuell wechseln. Der Host liest ~/.hindsight/coding-agent.json (oder HINDSIGHT_CONFIG) und ruft die Hindsight-HTTP-API v1 auf; die Seite bezieht Daten ausschließlich über die sitzungsauthentifizierte DSH-Route /dsh-hindsight-workbench/*, und das API-Token bleibt im Host, ohne Browser oder Protokolle zu erreichen; eine eigene Token-Konfiguration im Plugin ist nicht nötig. Das Plugin schreibt, korrigiert und löscht keine Hindsight-Daten und ändert weder automatisches Recall noch Write-back oder Injection des Upstream-Plugins; da der Dienst langsam sein kann, werden Suche und Reflexion nur auf Anforderung gestartet und lassen sich in der Oberfläche abbrechen."
+  }
+}

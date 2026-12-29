@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Memoria de Hindsight",
+    "description": "Añade en la barra lateral la entrada de solo lectura «Hindsight memory»: un resumen de nodos, documentos, Pages y operaciones, navegación en árbol y búsqueda de Pages con lectura de su Markdown, búsqueda explícita en los recuerdos sin procesar y una pregunta de reflexión profunda, además de listas de documentos y operaciones; el banco se resuelve desde el espacio de trabajo y también puede cambiarse a mano. El Host lee ~/.hindsight/coding-agent.json (o HINDSIGHT_CONFIG) y llama a la API HTTP v1 de Hindsight; la página solo obtiene datos por la ruta DSH /dsh-hindsight-workbench/* autenticada por sesión, y el token de API nunca sale del Host ni llega al navegador o a los registros, sin necesidad de configurarlo en el plugin. No escribe, corrige ni elimina datos de Hindsight ni modifica el recall, la escritura o la inyección automáticos del plugin original; como el servicio puede tardar, la búsqueda y la reflexión solo se lanzan a petición y pueden cancelarse en la interfaz."
+  }
+}
