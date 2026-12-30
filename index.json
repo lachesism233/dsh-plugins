@@ -1,0 +1,121 @@
+{
+  "format": 1,
+  "title": {
+    "en": "Lachesism233's DSH plugins",
+    "zh": "Lachesism233 的 DSH 插件"
+  },
+  "description": {
+    "en": "Plugins for DeepSeek Harness: local usage and cost analytics, and a read-only Hindsight memory workbench.",
+    "zh": "DeepSeek Harness 插件：本地用量与费用看板，以及只读的 Hindsight 记忆工作台。"
+  },
+  "metadata": {
+    "categories": {
+      "usage": {
+        "title": {
+          "en": "Usage & cost",
+          "zh": "用量与费用"
+        }
+      },
+      "memory": {
+        "title": {
+          "en": "Memory",
+          "zh": "记忆"
+        }
+      }
+    },
+    "labels": {
+      "local": {
+        "title": {
+          "en": "Local",
+          "zh": "本地"
+        }
+      },
+      "readonly": {
+        "title": {
+          "en": "Read-only",
+          "zh": "只读"
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "@local/dsh-usage-cost",
+      "title": {
+        "en": "Usage & cost",
+        "zh": "用量与费用"
+      },
+      "description": {
+        "en": "Local usage and estimated cost dashboard for DSH, with official DeepSeek pricing, models.dev catalog pricing, live USD/CNY conversion, trends and a customizable sidebar badge.",
+        "zh": "DSH 本地用量与估算费用看板：按官方 DeepSeek 牌价、models.dev 目录价与实时 USD/CNY 汇率估算，支持趋势图和自定义侧边栏角标。"
+      },
+      "icon": "dsh-usage-cost/icon.svg",
+      "author": "Lachesism233",
+      "homepage": "https://github.com/lachesism233/dsh-plugins/tree/main/dsh-usage-cost",
+      "repository": {
+        "url": "https://github.com/lachesism233/dsh-plugins",
+        "directory": "dsh-usage-cost"
+      },
+      "metadata": {
+        "category": "usage",
+        "labels": [
+          "local"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.13.0",
+          "publishTimestamp": 1798392046,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/lachesism233/dsh-plugins",
+            "commit": "a31ab46959c7ef31ef840bcd37d78b307ca3fa11",
+            "path": "dsh-usage-cost"
+          },
+          "engines": {
+            "dsh": "^0.4.0-rc.1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "@local/dsh-hindsight-workbench",
+      "title": {
+        "en": "Hindsight memory",
+        "zh": "Hindsight 记忆"
+      },
+      "description": {
+        "en": "Read-only Hindsight memory workbench for DSH: browse Pages, memories, documents and operations, or run an explicit reflect query.",
+        "zh": "DSH 只读 Hindsight 记忆工作台：浏览 Pages、原始记忆、文档与操作，或显式发起深度回忆。"
+      },
+      "icon": "dsh-hindsight-workbench/icon.svg",
+      "author": "Lachesism233",
+      "homepage": "https://github.com/lachesism233/dsh-plugins/tree/main/dsh-hindsight-workbench",
+      "repository": {
+        "url": "https://github.com/lachesism233/dsh-plugins",
+        "directory": "dsh-hindsight-workbench"
+      },
+      "metadata": {
+        "category": "memory",
+        "labels": [
+          "readonly"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1798564593,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/lachesism233/dsh-plugins",
+            "commit": "639821d053d5e622cb35fb7e8e93a6923740be13",
+            "path": "dsh-hindsight-workbench"
+          },
+          "engines": {
+            "dsh": "^0.4.0-rc.2"
+          }
+        }
+      ]
+    }
+  ]
+}
