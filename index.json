@@ -108,7 +108,7 @@
           "source": {
             "type": "git",
             "url": "https://github.com/lachesism233/dsh-plugins",
-            "commit": "639821d053d5e622cb35fb7e8e93a6923740be13",
+            "commit": "77ad3a10ef61eb4f7456bc2f87539754df82cb17",
             "path": "dsh-hindsight-workbench"
           },
           "engines": {
