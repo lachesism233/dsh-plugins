@@ -988,6 +988,34 @@ export function createHindsightClient({
     return request('GET', `${bankRoot(bank)}/stats`, options)
   }
 
+  async function health(options = {}) {
+    return request('GET', '/health', options)
+  }
+
+  async function version(options = {}) {
+    return request('GET', '/version', options)
+  }
+
+  async function timeseries(bank, options = {}) {
+    const opts = isRecord(options) ? options : {}
+    const period = ['1h', '12h', '1d', '7d', '30d', '90d'].includes(opts.period) ? opts.period : '7d'
+    const params = new URLSearchParams()
+    params.set('period', period)
+    params.set('time_field', 'created_at')
+    return request('GET', `${bankRoot(bank)}/stats/memories-timeseries?${params.toString()}`, opts)
+  }
+
+  async function memoriesList(bank, options = {}) {
+    const opts = isRecord(options) ? options : {}
+    const limit = clampInteger(opts.limit, 60, 1, 100)
+    const offset = nonNegativeInteger(opts.offset, 0)
+    const params = new URLSearchParams()
+    params.set('limit', String(limit))
+    params.set('offset', String(offset))
+    if (opts.q !== undefined && opts.q !== null && String(opts.q) !== '') params.set('q', String(opts.q))
+    return request('GET', `${bankRoot(bank)}/memories/list?${params.toString()}`, opts)
+  }
+
   async function pagesTree(bank, options = {}) {
     return request('GET', `${bankRoot(bank)}/pages/tree`, options)
   }
@@ -1016,7 +1044,7 @@ export function createHindsightClient({
 
   async function reflect(bank, query, options = {}) {
     const opts = isRecord(options) ? options : {}
-    const body = { query: String(query ?? '') }
+    const body = { query: String(query ?? ''), include: { facts: {} } }
     return request('POST', `${bankRoot(bank)}/reflect`, { ...opts, body }, REFLECT_DEFAULT_TIMEOUT_MS)
   }
 
@@ -1044,6 +1072,10 @@ export function createHindsightClient({
   return {
     listBanks,
     stats,
+    health,
+    version,
+    timeseries,
+    memoriesList,
     pagesTree,
     pagesSearch,
     page,

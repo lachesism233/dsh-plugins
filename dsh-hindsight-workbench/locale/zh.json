@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Hindsight 记忆",
-    "description": "在侧边栏增加只读的「Hindsight 记忆」入口：查看节点、文档、Pages 与操作概览，按树浏览或搜索 Pages 并阅读其 Markdown，显式检索原始记忆或发起深度回忆，查看文档与操作列表；银行默认按工作区自动解析，也可手动切换任意 bank。Host 读取 ~/.hindsight/coding-agent.json（或 HINDSIGHT_CONFIG）并调用 Hindsight HTTP API v1，页面只通过 DSH 同源会话认证路由 /dsh-hindsight-workbench/* 取数；API Token 仅留在 Host，不发送到浏览器或日志，插件内无需另配 token，也不发送遥测。插件不写入、不纠正、不删除任何 Hindsight 数据，不改动上游的自动召回、写回与注入；由于服务偶尔较慢，记忆检索与深度回忆只在手动触发时执行，并可在界面中取消。"
+    "description": "在侧边栏增加只读的「Hindsight 记忆」入口，提供记忆观测台：概览（记忆节点、关联、文档、Pages、类型构成、近 7 天新增图与全部记忆库，5 秒实时刷新）、记忆（浏览、搜索、显式语义回忆）、Pages（待刷新状态、Markdown 阅读）、文档（元数据与搜索）和提问（显式 reflect）。记忆库按工作区自动解析，也可手动切换。Host 读取 ~/.hindsight/coding-agent.json（或 HINDSIGHT_CONFIG）并调用 Hindsight HTTP API v1；页面只访问 DSH 同源会话认证路由 /dsh-hindsight-workbench/*，API Token 仅留在 Host，不发送到浏览器或日志，也不发送遥测；不写入、不纠正、不删除任何 Hindsight 数据，界面跟随 DSH 主题。"
   }
 }

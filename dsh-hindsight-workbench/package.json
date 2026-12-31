@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-hindsight-workbench",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Read-only Hindsight memory workbench for DSH: browse banks, pages, raw memories, documents and operations, and ask an explicit reflect question through a same-origin Host proxy",
+  "description": "Read-only Hindsight memory observatory for DSH: overview stats, 7-day activity, bank switching, live refresh, memory browse/search and semantic recall, Pages, documents, and explicit reflect through a same-origin Host proxy",
   "type": "module",
   "exports": {
     ".": "./index.js",

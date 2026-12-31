@@ -11,28 +11,28 @@ export const ROUTE_PREFIX = '/dsh-hindsight-workbench'
 
 export const ROUTE_PATHS = [
   '/context',
-  '/banks',
   '/overview',
-  '/pages/tree',
-  '/pages/search',
-  '/pages/page',
+  '/timeseries',
+  '/memories',
   '/memories/recall',
   '/memories/reflect',
+  '/pages/tree',
+  '/pages/page',
   '/documents',
-  '/operations',
 ]
 
 const POST_ROUTES = new Set(['/memories/recall', '/memories/reflect'])
 const BODY_LIMIT = 64 * 1024
+const PERIODS = new Set(['1h', '12h', '1d', '7d', '30d', '90d'])
 
 const DEFAULT_TIMEOUTS = {
-  banks: 20000,
-  overview: 20000,
+  overview: 30000,
+  timeseries: 20000,
+  memories: 20000,
   pages: 20000,
-  recall: 45000,
-  reflect: 70000,
+  recall: 120000,
+  reflect: 300000,
   documents: 20000,
-  operations: 20000,
 }
 
 class RequestError extends Error {
@@ -56,12 +56,25 @@ function numberOr(value, fallback = 0) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
 
+function nonNegative(value, fallback = 0) {
+  return Math.max(0, numberOr(value, fallback))
+}
+
 function optionalString(value, max = 1000) {
   return typeof value === 'string' ? value.slice(0, max) : null
 }
 
 function stringList(value) {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string') : []
+}
+
+function numberMap(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const out = {}
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === 'number' && Number.isFinite(item)) out[key] = item
+  }
+  return out
 }
 
 function redact(text, token) {
@@ -182,7 +195,7 @@ function sanitizeContext(context) {
   }
 }
 
-function projectBank(bank) {
+function projectBankBase(bank) {
   if (!bank || typeof bank !== 'object') return null
   const bankId = bank.bank_id ?? bank.id ?? bank.name
   if (typeof bankId !== 'string' || !bankId) return null
@@ -200,12 +213,14 @@ export function projectStats(stats, fallbackBankId) {
   return {
     bankId: typeof s.bank_id === 'string' ? s.bank_id : fallbackBankId,
     totalNodes: numberOr(s.total_nodes),
+    totalLinks: numberOr(s.total_links),
     totalDocuments: numberOr(s.total_documents),
     totalObservations: numberOr(s.total_observations),
-    nodesByFactType: s.nodes_by_fact_type && typeof s.nodes_by_fact_type === 'object' ? s.nodes_by_fact_type : {},
+    nodesByFactType: numberMap(s.nodes_by_fact_type),
+    linksByLinkType: numberMap(s.links_by_link_type),
     pendingOperations: numberOr(s.pending_operations),
     failedOperations: numberOr(s.failed_operations),
-    operationsByStatus: s.operations_by_status && typeof s.operations_by_status === 'object' ? s.operations_by_status : {},
+    operationsByStatus: numberMap(s.operations_by_status),
     lastConsolidatedAt: optionalString(s.last_consolidated_at, 64),
     lastMemoryWriteAt: optionalString(s.last_memory_write_at, 64),
     pendingConsolidation: numberOr(s.pending_consolidation),
@@ -214,25 +229,24 @@ export function projectStats(stats, fallbackBankId) {
   }
 }
 
-function projectTreeNodes(nodes, depth = 0, budget = { left: 1000 }) {
-  if (!Array.isArray(nodes) || depth > 8) return []
-  const out = []
-  for (const node of nodes) {
-    if (!node || typeof node !== 'object') continue
-    if (budget.left <= 0) break
-    budget.left -= 1
-    const children = projectTreeNodes(node.children, depth + 1, budget)
-    out.push({
-      id: typeof node.id === 'string' ? node.id : '',
-      kind: typeof node.kind === 'string' ? node.kind : 'page',
-      name: typeof node.name === 'string' ? node.name : '',
-      description: truncate(node.description, 240),
-      tags: stringList(node.tags).slice(0, 24),
-      childCount: children.length,
-      children,
-    })
+function fallbackStats(bank) {
+  return {
+    bankId: bank.bankId,
+    totalNodes: bank.factCount,
+    totalLinks: 0,
+    totalDocuments: 0,
+    totalObservations: 0,
+    nodesByFactType: {},
+    linksByLinkType: {},
+    pendingOperations: 0,
+    failedOperations: 0,
+    operationsByStatus: {},
+    lastConsolidatedAt: null,
+    lastMemoryWriteAt: bank.lastWriteAt,
+    pendingConsolidation: 0,
+    failedConsolidation: 0,
+    pausedMentalModels: 0,
   }
-  return out
 }
 
 export function countTreeNodes(roots) {
@@ -249,81 +263,209 @@ export function countTreeNodes(roots) {
   return count
 }
 
-function projectSearchResults(results) {
-  if (!Array.isArray(results)) return []
-  return results.slice(0, 100).map((row) => ({
-    id: typeof row?.id === 'string' ? row.id : '',
-    name: typeof row?.name === 'string' ? row.name : '',
-    mentalModelId: typeof row?.mental_model_id === 'string' ? row.mental_model_id : null,
-    sourceQuery: truncate(row?.source_query, 240),
-    snippet: truncate(row?.snippet, 400),
-    scores: row?.scores && typeof row.scores === 'object' ? row.scores : null,
-    updatedAt: optionalString(row?.updated_at, 64),
-  }))
+function projectTreeNodes(nodes, depth = 0, budget = { left: 1000 }) {
+  if (!Array.isArray(nodes) || depth > 8) return []
+  const out = []
+  for (const node of nodes) {
+    if (!node || typeof node !== 'object') continue
+    if (budget.left <= 0) break
+    budget.left -= 1
+    const children = projectTreeNodes(node.children, depth + 1, budget)
+    out.push({
+      id: typeof node.id === 'string' ? node.id : '',
+      kind: typeof node.kind === 'string' ? node.kind : 'page',
+      name: typeof node.name === 'string' ? node.name : '',
+      description: truncate(node.description, 4000),
+      tags: stringList(node.tags).slice(0, 32),
+      mentalModelId: optionalString(node.mental_model_id, 200),
+      timestamp: optionalString(node.timestamp, 64),
+      isStale: node.is_stale === true,
+      lastRefreshFailedAt: optionalString(node.last_refresh_failed_at, 64),
+      childCount: children.length,
+      children,
+    })
+  }
+  return out
 }
 
 function projectPage(page) {
   const p = page && typeof page === 'object' ? page : {}
-  let markdown = typeof p.markdown === 'string' ? p.markdown : ''
-  if (!markdown && typeof p.body === 'string') markdown = p.body
+  const rawBody = typeof p.body === 'string' ? p.body : ''
+  const rawMarkdown = typeof p.markdown === 'string' ? p.markdown : ''
   return {
     id: typeof p.id === 'string' ? p.id : '',
     name: typeof p.name === 'string' ? p.name : '',
     type: typeof p.type === 'string' ? p.type : 'page',
-    description: truncate(p.description, 2000),
+    description: truncate(p.description, 4000),
     tags: stringList(p.tags).slice(0, 32),
     timestamp: optionalString(p.timestamp, 64),
-    markdown: truncate(markdown, 600000),
+    body: truncate(rawBody || rawMarkdown, 600000),
+    markdown: truncate(rawMarkdown || rawBody, 600000),
   }
 }
 
-function projectRecallResults(results) {
-  if (!Array.isArray(results)) return []
-  return results.slice(0, 80).map((row) => {
-    const r = row && typeof row === 'object' ? row : {}
-    return {
-      id: typeof r.id === 'string' ? r.id : null,
-      type: typeof r.type === 'string' ? r.type : null,
-      text: truncate(r.text, 8000),
-      tags: stringList(r.tags).slice(0, 24),
-      scores: r.scores && typeof r.scores === 'object' ? r.scores : null,
-      context: optionalString(r.context, 1000),
-      documentId: optionalString(r.document_id, 300),
-      mentionedAt: optionalString(r.mentioned_at, 64),
-    }
-  })
+function normalizeEntities(value) {
+  if (Array.isArray(value)) return value.filter((item) => typeof item === 'string').slice(0, 32)
+  if (typeof value === 'string' && value) {
+    return value.split(/[,，]/).map((item) => item.trim()).filter(Boolean).slice(0, 32)
+  }
+  return []
+}
+
+function projectMemoryItem(row) {
+  const r = row && typeof row === 'object' ? row : {}
+  const sourceIds = Array.isArray(r.source_memory_ids)
+    ? r.source_memory_ids
+    : (Array.isArray(r.source_fact_ids) ? r.source_fact_ids : [])
+  const rawType = typeof r.type === 'string' ? r.type : (typeof r.fact_type === 'string' ? r.fact_type : null)
+  const proof = typeof r.proof_count === 'number' && Number.isFinite(r.proof_count) ? r.proof_count : null
+  return {
+    id: typeof r.id === 'string' ? r.id : null,
+    type: rawType,
+    text: truncate(r.text, 8000),
+    tags: stringList(r.tags).slice(0, 32),
+    scores: r.scores && typeof r.scores === 'object' ? r.scores : null,
+    context: optionalString(r.context, 2000),
+    documentId: optionalString(r.document_id, 300),
+    mentionedAt: optionalString(r.mentioned_at, 64),
+    date: optionalString(r.date, 64),
+    occurredStart: optionalString(r.occurred_start, 64),
+    occurredEnd: optionalString(r.occurred_end, 64),
+    entities: normalizeEntities(r.entities),
+    proofCount: proof,
+    sourceMemoryIds: sourceIds.filter((item) => typeof item === 'string').slice(0, 32),
+    state: optionalString(r.state, 32),
+  }
+}
+
+function projectBasisItem(item) {
+  if (typeof item === 'string') return { id: null, type: null, text: truncate(item, 4000) }
+  if (!item || typeof item !== 'object') return { id: null, type: null, text: '' }
+  const rawType = typeof item.type === 'string' ? item.type : (typeof item.fact_type === 'string' ? item.fact_type : null)
+  return {
+    id: optionalString(item.id, 200),
+    type: rawType,
+    text: truncate(typeof item.text === 'string' ? item.text : (typeof item.content === 'string' ? item.content : ''), 4000),
+  }
 }
 
 function projectReflect(data) {
   const d = data && typeof data === 'object' ? data : {}
-  return {
+  const out = {
     text: typeof d.text === 'string' ? d.text : '',
     abstained: Boolean(d.abstained),
-    basedOn: d.based_on && typeof d.based_on === 'object' ? d.based_on : null,
+    basedOn: null,
   }
+  const raw = d.based_on
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  const hasGrouped = Array.isArray(raw.world) || Array.isArray(raw.experience) || Array.isArray(raw.observation)
+  if (hasGrouped) {
+    const grouped = {}
+    for (const key of ['world', 'experience', 'observation']) {
+      grouped[key] = (Array.isArray(raw[key]) ? raw[key] : []).slice(0, 50).map(projectBasisItem)
+    }
+    out.basedOn = grouped
+    return out
+  }
+  if (Array.isArray(raw.memories)) {
+    const grouped = { world: [], experience: [], observation: [] }
+    for (const item of raw.memories.slice(0, 150)) {
+      const basis = projectBasisItem(item)
+      const key = basis.type === 'world' || basis.type === 'experience' || basis.type === 'observation'
+        ? basis.type
+        : 'observation'
+      if (grouped[key].length < 50) grouped[key].push(basis)
+    }
+    out.basedOn = grouped
+  }
+  return out
 }
 
 function projectDocument(item) {
   const d = item && typeof item === 'object' ? item : {}
+  const retain = d.retain_params && typeof d.retain_params === 'object' ? d.retain_params : {}
   return {
     id: typeof d.id === 'string' ? d.id : '',
+    context: truncate(typeof retain.context === 'string' ? retain.context : '', 1000),
     tags: stringList(d.tags).slice(0, 32),
     createdAt: optionalString(d.created_at, 64),
     updatedAt: optionalString(d.updated_at, 64),
-    factCount: numberOr(d.memory_unit_count),
+    textLength: nonNegative(d.text_length),
+    factCount: nonNegative(d.memory_unit_count),
   }
 }
 
-function projectOperation(item) {
-  const o = item && typeof item === 'object' ? item : {}
+async function mapWithConcurrency(items, limit, mapper) {
+  const list = Array.isArray(items) ? items : []
+  const out = new Array(list.length)
+  let cursor = 0
+  async function worker() {
+    while (cursor < list.length) {
+      const index = cursor
+      cursor += 1
+      out[index] = await mapper(list[index], index)
+    }
+  }
+  const workers = Math.min(Math.max(1, limit), list.length)
+  await Promise.all(Array.from({ length: workers }, () => worker()))
+  return out
+}
+
+async function buildOverview(client, context, signal, timeouts) {
+  const healthPromise = typeof client.health === 'function'
+    ? client.health({ signal, timeoutMs: timeouts.overview })
+    : Promise.reject(new Error('health is unavailable'))
+  const versionPromise = typeof client.version === 'function'
+    ? client.version({ signal, timeoutMs: timeouts.overview })
+    : Promise.reject(new Error('version is unavailable'))
+  const [banksResult, healthResult, versionResult] = await Promise.allSettled([
+    client.listBanks({ signal, timeoutMs: timeouts.overview }),
+    healthPromise,
+    versionPromise,
+  ])
+  if (banksResult.status === 'rejected') throw banksResult.reason
+  const rawBanks = Array.isArray(banksResult.value?.banks) ? banksResult.value.banks : []
+  const rows = await mapWithConcurrency(rawBanks, 4, async (raw) => {
+    const base = projectBankBase(raw)
+    if (!base) return null
+    if (signal?.aborted) throw new HindsightError('aborted', 'Hindsight request was aborted.')
+    const [statsResult, treeResult] = await Promise.allSettled([
+      client.stats(base.bankId, { signal, timeoutMs: timeouts.overview }),
+      client.pagesTree(base.bankId, { signal, timeoutMs: timeouts.overview }),
+    ])
+    for (const result of [statsResult, treeResult]) {
+      if (result.status === 'rejected' && result.reason instanceof HindsightError && result.reason.code === 'aborted') {
+        throw result.reason
+      }
+    }
+    if (signal?.aborted) throw new HindsightError('aborted', 'Hindsight request was aborted.')
+    const stats = statsResult.status === 'fulfilled'
+      ? projectStats(statsResult.value, base.bankId)
+      : fallbackStats(base)
+    const pagesCount = treeResult.status === 'fulfilled' ? countTreeNodes(treeResult.value?.roots) : null
+    return { ...base, stats, pagesCount }
+  })
+  const banks = rows.filter(Boolean)
+  const totals = banks.reduce((acc, bank) => {
+    acc.nodes += bank.stats.totalNodes
+    acc.links += bank.stats.totalLinks
+    acc.documents += bank.stats.totalDocuments
+    if (bank.pagesCount !== null) acc.pages += bank.pagesCount
+    return acc
+  }, { banks: banks.length, nodes: 0, links: 0, documents: 0, pages: 0 })
   return {
-    id: typeof o.operation_id === 'string' ? o.operation_id : (typeof o.id === 'string' ? o.id : ''),
-    status: typeof o.status === 'string' ? o.status : null,
-    type: optionalString(o.operation_type ?? o.task_type, 120),
-    createdAt: optionalString(o.created_at, 64),
-    updatedAt: optionalString(o.updated_at ?? o.completed_at, 64),
-    errorMessage: optionalString(o.error_message, 400),
-    progress: o.progress && typeof o.progress === 'object' ? o.progress : null,
+    banks,
+    totals,
+    health: healthResult.status === 'fulfilled' && healthResult.value && typeof healthResult.value.status === 'string'
+      ? { status: healthResult.value.status }
+      : null,
+    version: versionResult.status === 'fulfilled' && typeof versionResult.value?.api_version === 'string'
+      ? versionResult.value.api_version
+      : null,
+    resolvedBankId: context.bankId ?? null,
+    resolvedDisabled: Boolean(context.disabled),
+    resolvedDisabledReason: context.disabledReason ?? null,
+    generatedAt: Date.now(),
   }
 }
 
@@ -337,13 +479,13 @@ export function createRequestHandler(options = {}) {
   const fetchImpl = options.fetchImpl
   const pluginConfig = options.config && typeof options.config === 'object' ? options.config : {}
   const timeouts = {
-    banks: positiveNumber(pluginConfig.banksTimeoutMs, DEFAULT_TIMEOUTS.banks),
     overview: positiveNumber(pluginConfig.overviewTimeoutMs, DEFAULT_TIMEOUTS.overview),
+    timeseries: positiveNumber(pluginConfig.timeseriesTimeoutMs, DEFAULT_TIMEOUTS.timeseries),
+    memories: positiveNumber(pluginConfig.memoriesTimeoutMs, DEFAULT_TIMEOUTS.memories),
     pages: positiveNumber(pluginConfig.pagesTimeoutMs, DEFAULT_TIMEOUTS.pages),
     recall: positiveNumber(pluginConfig.recallTimeoutMs, DEFAULT_TIMEOUTS.recall),
     reflect: positiveNumber(pluginConfig.reflectTimeoutMs, DEFAULT_TIMEOUTS.reflect),
     documents: positiveNumber(pluginConfig.documentsTimeoutMs, DEFAULT_TIMEOUTS.documents),
-    operations: positiveNumber(pluginConfig.operationsTimeoutMs, DEFAULT_TIMEOUTS.operations),
   }
 
   async function contextFor(workspace) {
@@ -411,6 +553,11 @@ export function createRequestHandler(options = {}) {
     return text
   }
 
+  function optionalQuery(value, maxLength) {
+    const text = typeof value === 'string' ? value.trim() : ''
+    return text ? text.slice(0, maxLength) : undefined
+  }
+
   return async function handler(req, res) {
     const controller = new AbortController()
     const tokenRef = { value: null }
@@ -451,65 +598,46 @@ export function createRequestHandler(options = {}) {
 
       const { context, client } = await connectionFor(workspace, tokenRef)
 
-      if (route === '/banks') {
-        const data = await client.listBanks({ signal, timeoutMs: timeouts.banks })
-        const banks = Array.isArray(data?.banks) ? data.banks.map(projectBank).filter(Boolean) : []
-        sendOk(res, {
-          banks,
-          resolvedBankId: context.bankId ?? null,
-          resolvedDisabled: Boolean(context.disabled),
-          resolvedDisabledReason: context.disabledReason ?? null,
-          configExists: Boolean(context.configExists),
-        })
-        return
-      }
-
       if (route === '/overview') {
+        const overview = await buildOverview(client, context, signal, timeouts)
+        sendOk(res, overview)
+        return
+      }
+
+      if (route === '/timeseries') {
         const bank = bankOf(url.searchParams.get('bank'))
-        const [statsResult, treeResult] = await Promise.allSettled([
-          client.stats(bank, { signal, timeoutMs: timeouts.overview }),
-          client.pagesTree(bank, { signal, timeoutMs: timeouts.overview }),
-        ])
-        if (statsResult.status === 'rejected') throw statsResult.reason
-        const pagesCount = treeResult.status === 'fulfilled'
-          ? countTreeNodes(treeResult.value?.roots)
-          : null
+        const rawPeriod = url.searchParams.get('period')
+        const period = rawPeriod === null || rawPeriod === '' ? '7d' : rawPeriod
+        if (!PERIODS.has(period)) {
+          throw new RequestError(400, 'bad-request', 'A valid period is required.')
+        }
+        const data = await client.timeseries(bank, { period, signal, timeoutMs: timeouts.timeseries })
+        const buckets = Array.isArray(data?.buckets)
+          ? data.buckets.slice(0, 500).map((bucket) => ({
+            time: optionalString(bucket?.time, 64) ?? '',
+            world: nonNegative(bucket?.world),
+            experience: nonNegative(bucket?.experience),
+            observation: nonNegative(bucket?.observation),
+          }))
+          : []
+        sendOk(res, { bank, period, buckets })
+        return
+      }
+
+      if (route === '/memories') {
+        const bank = bankOf(url.searchParams.get('bank'))
+        const limit = intParam(url.searchParams.get('limit'), 60, 1, 100)
+        const offset = intParam(url.searchParams.get('offset'), 0, 0, 100000)
+        const q = optionalQuery(url.searchParams.get('q'), 200)
+        const data = await client.memoriesList(bank, { limit, offset, q, signal, timeoutMs: timeouts.memories })
+        const items = (Array.isArray(data?.items) ? data.items : []).slice(0, limit).map(projectMemoryItem)
         sendOk(res, {
           bank,
-          stats: projectStats(statsResult.value, bank),
-          pagesCount,
-          pagesAvailable: treeResult.status === 'fulfilled',
-          fetchedAt: Date.now(),
+          total: Number.isFinite(data?.total) ? Math.max(0, data.total) : null,
+          limit,
+          offset,
+          items,
         })
-        return
-      }
-
-      if (route === '/pages/tree') {
-        const bank = bankOf(url.searchParams.get('bank'))
-        const data = await client.pagesTree(bank, { signal, timeoutMs: timeouts.pages })
-        sendOk(res, { bank, roots: projectTreeNodes(data?.roots) })
-        return
-      }
-
-      if (route === '/pages/search') {
-        const bank = bankOf(url.searchParams.get('bank'))
-        const query = queryText(url.searchParams.get('q'), 200, 'query')
-        const limit = intParam(url.searchParams.get('limit'), 20, 1, 50)
-        const data = await client.pagesSearch(bank, query, { limit, signal, timeoutMs: timeouts.pages })
-        sendOk(res, {
-          bank,
-          query,
-          total: Number.isFinite(data?.total) ? data.total : null,
-          results: projectSearchResults(data?.results),
-        })
-        return
-      }
-
-      if (route === '/pages/page') {
-        const bank = bankOf(url.searchParams.get('bank'))
-        const pageId = identifier(url.searchParams.get('id'), 'page id', 300)
-        const page = await client.page(bank, pageId, { signal, timeoutMs: timeouts.pages })
-        sendOk(res, { bank, page: projectPage(page) })
         return
       }
 
@@ -518,7 +646,11 @@ export function createRequestHandler(options = {}) {
         const query = queryText(body?.query, 2000, 'query')
         const maxTokens = intParam(body?.maxTokens, 1000, 100, 4000)
         const data = await client.recall(bank, query, { maxTokens, signal, timeoutMs: timeouts.recall })
-        sendOk(res, { bank, query, results: projectRecallResults(data?.results) })
+        sendOk(res, {
+          bank,
+          query,
+          results: (Array.isArray(data?.results) ? data.results : []).slice(0, 80).map(projectMemoryItem),
+        })
         return
       }
 
@@ -530,34 +662,33 @@ export function createRequestHandler(options = {}) {
         return
       }
 
-      if (route === '/documents') {
+      if (route === '/pages/tree') {
         const bank = bankOf(url.searchParams.get('bank'))
-        const limit = intParam(url.searchParams.get('limit'), 30, 1, 100)
-        const offset = intParam(url.searchParams.get('offset'), 0, 0, 100000)
-        const rawQuery = (url.searchParams.get('q') || '').trim()
-        const q = rawQuery ? rawQuery.slice(0, 200) : undefined
-        const data = await client.documents(bank, { limit, offset, q, signal, timeoutMs: timeouts.documents })
-        sendOk(res, {
-          bank,
-          total: Number.isFinite(data?.total) ? data.total : null,
-          limit,
-          offset,
-          items: (Array.isArray(data?.items) ? data.items : []).map(projectDocument),
-        })
+        const data = await client.pagesTree(bank, { signal, timeoutMs: timeouts.pages })
+        sendOk(res, { bank, roots: projectTreeNodes(data?.roots) })
         return
       }
 
-      if (route === '/operations') {
+      if (route === '/pages/page') {
         const bank = bankOf(url.searchParams.get('bank'))
-        const limit = intParam(url.searchParams.get('limit'), 20, 1, 100)
+        const pageId = identifier(url.searchParams.get('id'), 'page id', 300)
+        const page = await client.page(bank, pageId, { signal, timeoutMs: timeouts.pages })
+        sendOk(res, { bank, page: projectPage(page) })
+        return
+      }
+
+      if (route === '/documents') {
+        const bank = bankOf(url.searchParams.get('bank'))
+        const limit = intParam(url.searchParams.get('limit'), 25, 1, 100)
         const offset = intParam(url.searchParams.get('offset'), 0, 0, 100000)
-        const data = await client.operations(bank, { limit, offset, signal, timeoutMs: timeouts.operations })
+        const q = optionalQuery(url.searchParams.get('q'), 200)
+        const data = await client.documents(bank, { limit, offset, q, signal, timeoutMs: timeouts.documents })
         sendOk(res, {
           bank,
-          total: Number.isFinite(data?.total) ? data.total : null,
+          total: Number.isFinite(data?.total) ? Math.max(0, data.total) : null,
           limit,
           offset,
-          operations: (Array.isArray(data?.operations) ? data.operations : []).map(projectOperation),
+          items: (Array.isArray(data?.items) ? data.items : []).slice(0, limit).map(projectDocument),
         })
         return
       }

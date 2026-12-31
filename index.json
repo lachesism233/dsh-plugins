@@ -5,8 +5,8 @@
     "zh": "Lachesism233 的 DSH 插件"
   },
   "description": {
-    "en": "Plugins for DeepSeek Harness: local usage and cost analytics, and a read-only Hindsight memory workbench.",
-    "zh": "DeepSeek Harness 插件：本地用量与费用看板，以及只读的 Hindsight 记忆工作台。"
+    "en": "Plugins for DeepSeek Harness: local usage and cost analytics, and a read-only Hindsight memory observatory.",
+    "zh": "DeepSeek Harness 插件：本地用量与费用看板，以及只读的 Hindsight 记忆观测台。"
   },
   "metadata": {
     "categories": {
@@ -85,8 +85,8 @@
         "zh": "Hindsight 记忆"
       },
       "description": {
-        "en": "Read-only Hindsight memory workbench for DSH: browse Pages, memories, documents and operations, or run an explicit reflect query.",
-        "zh": "DSH 只读 Hindsight 记忆工作台：浏览 Pages、原始记忆、文档与操作，或显式发起深度回忆。"
+        "en": "Read-only Hindsight memory observatory for DSH: overview stats, 7-day activity, bank switching, live refresh, memory browse/search and semantic recall, Pages, documents and explicit reflect.",
+        "zh": "DSH 只读 Hindsight 记忆观测台：概览统计、近 7 天活跃度、记忆库切换与实时刷新、记忆浏览/搜索与语义回忆、Pages、文档及显式深度提问。"
       },
       "icon": "dsh-hindsight-workbench/icon.svg",
       "author": "Lachesism233",
@@ -103,8 +103,8 @@
       },
       "versions": [
         {
-          "version": "0.1.0",
-          "publishTimestamp": 1798564593,
+          "version": "0.2.0",
+          "publishTimestamp": 1798680317,
           "source": {
             "type": "git",
             "url": "https://github.com/lachesism233/dsh-plugins",

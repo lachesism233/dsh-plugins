@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Hindsight メモリ",
-    "description": "サイドバーに読み取り専用の「Hindsight memory」エントリを追加します。ノード・ドキュメント・Pages・操作の概要、Pages のツリー表示と検索および Markdown の閲覧、生のメモリの明示的な検索と深いリフレクション（reflect）、ドキュメントと操作の一覧を提供し、バンクはワークスペースから自動で解決されるほか手動でも切り替えられます。Host は ~/.hindsight/coding-agent.json（または HINDSIGHT_CONFIG）を読み、Hindsight HTTP API v1 を呼び出します。ページは DSH のセッション認証付き同一オリジンルート /dsh-hindsight-workbench/* からのみデータを取得し、API トークンは Host 内に留まってブラウザーやログには送られず、プラグイン側で別途トークンを設定する必要もありません。Hindsight への書き込み・修正・削除や上流プラグインの自動 recall・書き戻し・注入の変更は行わず、recall と reflect は手動でのみ実行され、処理が遅い場合は UI からキャンセルできます。"
+    "description": "サイドバーに読み取り専用の「Hindsight memory」観測パネルを追加します。ノード・関連・ドキュメント・Pages の数、種類の内訳、直近 7 日の追加グラフ、全バンクを表示する概要（5 秒ごとの自動更新）、閲覧・検索・明示的な意味リコールができるメモリ、更新待ち表示と Markdown 閲覧を備えた Pages、メタデータと検索を備えたドキュメント、明示的な reflect を行う質問画面を提供します。バンクはワークスペースから自動で解決され、手動でも切り替えられます。Host は ~/.hindsight/coding-agent.json（または HINDSIGHT_CONFIG）を読み、Hindsight HTTP API v1 を呼び出します。ページは DSH のセッション認証付き同一オリジンルート /dsh-hindsight-workbench/* のみを使用し、API トークンは Host 内に留まってブラウザーやログには送られず、テレメトリも送信しません。Hindsight への書き込み・修正・削除は行わず、UI は DSH のテーマに従います。"
   }
 }

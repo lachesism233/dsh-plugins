@@ -8,7 +8,7 @@ Lachesism233 的 DeepSeek Harness（DSH）插件合集。每个子目录都是�
 | 插件 | 包名 | 版本 | 说明 |
 | --- | --- | --- | --- |
 | [`dsh-usage-cost`](./dsh-usage-cost/README.md) | `@local/dsh-usage-cost` | 0.13.0 | 本地用量与费用账本（适配 DSH 0.4.0）：DeepSeek 模型按精确模型名匹配官方牌价（缓存 6 小时）；其他模型按“提供方 + 模型名”匹配 models.dev 公共目录（缓存 24 小时），并以**实时 USD/CNY 汇率**折算人民币估算（汇率与牌价并行刷新，缓存 6 小时、失败重试，无缓存时回退 7.2）；支持滚动近 24 小时范围与稳定时钟对齐分桶；趋势图自动细分到分钟 / 小时 / 天 / 周，支持柱状 / 平滑折线与键盘导航；看板记住上次范围与指标 / 图形选择；侧边栏角标使用精简快照并可自定义。 |
-| [`dsh-hindsight-workbench`](./dsh-hindsight-workbench/README.md) | `@local/dsh-hindsight-workbench` | 0.1.0 | 已有 Hindsight 记忆的只读人机界面：侧边栏「Hindsight 记忆」打开概览、Pages 浏览 / 搜索 / 阅读、原始记忆检索、文档与操作列表、显式深度回忆（reflect）；自动按工作区解析 bank 并可手动切换任意银行。Host 读取 `~/.hindsight/coding-agent.json` 并经同源会话认证路由代理 Hindsight HTTP API v1，Token 不出 Host；不写入、不改变上游自动召回 / 写回 / 注入。 |
+| [`dsh-hindsight-workbench`](./dsh-hindsight-workbench/README.md) | `@local/dsh-hindsight-workbench` | 0.2.0 | 已有 Hindsight 记忆的只读观测台：侧边栏「Hindsight 记忆」打开概览（节点 / 关联 / 文档 / Pages、类型构成、近 7 天新增、最近记忆、所有记忆库与 5 秒实时刷新）、记忆（浏览 / 搜索 / 显式语义回忆）、Pages（待刷新状态、Markdown 阅读）、文档（元数据与搜索）和提问（显式 reflect）；自动按工作区解析记忆库并可手动切换。界面跟随 DSH 主题，不单独复刻目标站皮肤；Host 读取 `~/.hindsight/coding-agent.json` 并经同源会话认证路由代理 Hindsight HTTP API v1，Token 不出 Host；不写入、不改变上游自动召回 / 写回 / 注入。 |
 
 ## 插件简介：dsh-usage-cost
 
@@ -20,10 +20,11 @@ Lachesism233 的 DeepSeek Harness（DSH）插件合集。每个子目录都是�
 
 ## 插件简介：dsh-hindsight-workbench
 
-- **只读记忆工作台**：本机若已安装 `@vectorize-io/hindsight-coding-agents`（或其他写入 Hindsight 的客户端），侧边栏会出现 **「Hindsight 记忆」**（英文界面为 `Hindsight memory`），打开后有五个页签：**概览 / Pages / 记忆 / 文档 / 深度回忆**。它只展示已有记忆，不提供写入、纠正、删除、重建 Pages 或编辑银行配置的入口，也不改动上游的自动召回、写回与注入。
-- **概览与工作区**：显示记忆节点 / 文档 / Pages / 待处理操作数、节点构成、最后写入与整合时间；顶部工作区来自 DSH 的 `useWorkspaces`，默认按 Hindsight 的 `mapPathToBank` → 静态 `bankId` → `bankIdTemplate`（默认 `coding-agent::{gitProject}`）规则自动解析银行，也可手动切换任意 bank。当前工作区还没有 Pages 时会给出空态并引导去「记忆」页签搜索原始记忆。
-- **Pages、记忆与深度回忆**：Pages 页支持树形浏览、关键词搜索、阅读 Markdown（剥离 frontmatter、点击 `[[page:<id>]]` 跳转）；「记忆」用 `memories/recall` 显式搜索原始记忆；「深度回忆」用 `memories/reflect` 显式发起推理。后两者**不会自动运行**，都支持取消与超时提示。文档列表只显示元数据（ID、标签、时间、事实数），不显示原文。
-- **数据与隐私**：Host 每次请求重新读取 Hindsight 配置（默认 `~/.hindsight/coding-agent.json`，可用 `HINDSIGHT_CONFIG` 指定），并只调用 Hindsight HTTP API v1 的只读查询端点；API Token 只留在 Host，不会下发到浏览器、日志或错误消息。页面只访问 DSH 同源会话认证路由 `/dsh-hindsight-workbench/*`，不直连 Hindsight、无遥测、无第三方资源。详细规则、限制与路由清单见 [插件说明](./dsh-hindsight-workbench/README.md)。
+- **只读记忆观测台**：本机若已安装 `@vectorize-io/hindsight-coding-agents`（或其他写入 Hindsight 的客户端），侧边栏会出现 **「Hindsight 记忆」**（英文界面为 `Hindsight memory`），打开后是仿目标站信息结构的五个视图：**概览 / 记忆 / Pages / 文档 / 提问**。它只展示已有记忆，不提供写入、纠正、删除、重建 Pages 或编辑银行配置的入口，也不改动上游的自动召回、写回与注入。界面跟随 DSH 主题与配色，**不照搬目标站的纸墨皮肤，也没有独立换肤按钮**。
+- **概览**：显示当前记忆库、上次写入 / 整理时间、记忆节点 / 关联 / 文档 / Pages 数字与待处理 / 失败操作等标签；`构成与活跃` 展示事实类型和关联类型的占比条，以及近 7 天新增的堆叠柱状图和每日明细表；下方是最近 6 条可展开记忆和所有记忆库列表（点击切换）。概览在实时开关打开且页面可见时每 5 秒刷新一次；图表与最近记忆超过 30 秒会重新读取。
+- **记忆、Pages 与文档**：记忆页有 `浏览 / 语义回忆` 两种模式：浏览模式服务端搜索并每次加载 60 条，可加载更多；语义回忆只在提交时调用 `memories/recall`，不自动运行，显示相关度分数。Pages 从树平铺成列表，带 `待刷新` 标记，阅读器安全渲染 Markdown（剥离 frontmatter，`[[page:<id>]]` / `[[<id>]]` 可跳转），并可展开 `生成提示词`。文档列表只显示上下文、标签、时间、字符数、记忆数与 ID，不显示原文，支持搜索与每次 25 条的分页；不再显示操作记录列表。
+- **提问**：显式提交后调用 `memories/reflect`，支持等待秒数、取消、Markdown 回答、`记忆里没有依据` 标记，以及按世界 / 经历 / 观察分组的依据；提问页不显示刷新按钮。
+- **数据与隐私**：Host 每次请求重新读取 Hindsight 配置（默认 `~/.hindsight/coding-agent.json`，可用 `HINDSIGHT_CONFIG` 指定），并只调用 Hindsight HTTP API v1 的只读查询端点（另用 `/health`、`/version` 展示状态）；API Token 只留在 Host，不会下发到浏览器、日志或错误消息。页面只访问 DSH 同源会话认证路由 `/dsh-hindsight-workbench/*`，不直连 Hindsight、无遥测、无第三方资源。详细规则、限制与路由清单见 [插件说明](./dsh-hindsight-workbench/README.md)。
 - **环境要求**：DSH Web 0.4.0-rc.2（`engines.dsh: ^0.4.0-rc.2`），一个可达的 Hindsight 服务及可用配置；无第三方运行时依赖、无构建步骤。
 
 ## 安装插件
@@ -97,12 +98,12 @@ dsh-plugins/
     ├── icon.svg                  # 插件图标
     ├── README.md                 # 插件说明、口径、限制
     └── tests/                    # 本地测试（不进入 bundle 运行时）
-└── dsh-hindsight-workbench/      # 只读 Hindsight 记忆工作台（另一个可独立安装的 bundle）
+└── dsh-hindsight-workbench/      # 只读 Hindsight 记忆观测台（另一个可独立安装的 bundle）
     ├── package.json              # dsh.bundle.patch + dsh.client
     ├── cordis.patch.yml          # 插入 profile 的 Loader 行
     ├── index.js                  # Host half：同源路由、参数校验、响应裁剪与错误映射
     ├── hindsight.js              # Hindsight 配置 / bank 解析 + 只读 HTTP 客户端
-    ├── client.js                 # Client half（侧边栏入口 + 概览 / Pages / 记忆 / 文档 / 深度回忆）
+    ├── client.js                 # Client half（侧边栏入口 + 概览 / 记忆 / Pages / 文档 / 提问）
     ├── locale/*.json             # Plugin Manager 展示文案（8 种语言）
     ├── icon.svg                  # 插件图标
     ├── README.md                 # 插件说明、配置、限制与路由清单
@@ -127,7 +128,7 @@ npm install
 npm test
 ```
 
-当前 56 项测试覆盖配置分层、token 回退与 linked worktree 的 bank 解析、Hindsight HTTP 客户端（超时 / 取消 / 脱敏 / 重定向禁止）、Host 同源路由与错误映射，以及用 jsdom + React 渲染真实 `client.js` 的界面流程。详见 [插件 README 的开发与测试](./dsh-hindsight-workbench/README.md#开发与测试)。
+当前 67 项测试（`hindsight.test.mjs` 31 项 + `host.test.mjs` 22 项 + `client.test.mjs` 14 项）覆盖配置分层、token 回退与 linked worktree 的 bank 解析、Hindsight HTTP 客户端（含 `health` / `version` / `timeseries` / `memoriesList`、超时 / 取消 / 脱敏 / 重定向禁止）、Host 同源路由与错误映射，以及用 jsdom + React 渲染真实 `client.js` 的观测台界面流程。详见 [插件 README 的开发与测试](./dsh-hindsight-workbench/README.md#开发与测试)。
 
 ## 许可
 

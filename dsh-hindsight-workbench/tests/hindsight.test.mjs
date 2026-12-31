@@ -1278,7 +1278,7 @@ test('client methods use expected methods, URLs, bodies and protected headers (i
   ])
   assert.equal(calls[6].body, JSON.stringify({ query: 'what now?', max_tokens: 321 }))
   assert.equal(calls[7].body, JSON.stringify({ query: 'default budget', max_tokens: 1000 }))
-  assert.equal(calls[8].body, JSON.stringify({ query: 'why did it change?' }))
+  assert.equal(calls[8].body, JSON.stringify({ query: 'why did it change?', include: { facts: {} } }))
 
   for (const call of calls) {
     assert.equal(call.redirect, 'error')
@@ -1392,4 +1392,39 @@ test('invalid JSON and network errors are coded without propagating raw errors o
   assert.ok(network instanceof HindsightError)
   assert.equal(network.code, 'network')
   assert.equal(JSON.stringify({ message: network.message, details: network.details, stack: network.stack }).includes(token), false)
+})
+
+test('client exposes health, version, timeseries and memory list endpoints for the observatory', async () => {
+  const payloads = {
+    health: { status: 'healthy' },
+    version: { api_version: '1.4.1' },
+    timeseries: { bank_id: 'team/repo:1', period: '30d', buckets: [] },
+    memories: { items: [], total: 0, limit: 100, offset: 5 },
+  }
+  const { fetchImpl, calls } = recordingFetch((url) => {
+    if (url.endsWith('/health')) return jsonResponse(payloads.health)
+    if (url.endsWith('/version')) return jsonResponse(payloads.version)
+    if (url.includes('/stats/memories-timeseries')) return jsonResponse(payloads.timeseries)
+    if (url.includes('/memories/list')) return jsonResponse(payloads.memories)
+    throw new Error('unexpected url ' + url)
+  })
+  const client = createHindsightClient({ apiUrl: 'https://hindsight.example.test/', apiToken: 'token-1234', fetchImpl })
+  assert.deepEqual(await client.health(), payloads.health)
+  assert.deepEqual(await client.version(), payloads.version)
+  assert.deepEqual(await client.timeseries('team/repo:1', { period: '30d' }), payloads.timeseries)
+  assert.deepEqual(await client.timeseries('team/repo:1', { period: 'weird' }), payloads.timeseries)
+  assert.deepEqual(await client.memoriesList('team/repo:1', { limit: 999, offset: 5, q: 'a b' }), payloads.memories)
+  const root = 'https://hindsight.example.test'
+  const bankRoot = `${root}/v1/default/banks/team%2Frepo%3A1`
+  assert.deepEqual(calls.map((call) => [call.method, call.url]), [
+    ['GET', `${root}/health`],
+    ['GET', `${root}/version`],
+    ['GET', `${bankRoot}/stats/memories-timeseries?period=30d&time_field=created_at`],
+    ['GET', `${bankRoot}/stats/memories-timeseries?period=7d&time_field=created_at`],
+    ['GET', `${bankRoot}/memories/list?limit=100&offset=5&q=a+b`],
+  ])
+  for (const call of calls) {
+    assert.equal(call.headers.Authorization, 'Bearer token-1234')
+    assert.equal(call.redirect, 'error')
+  }
 })
